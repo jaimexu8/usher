@@ -93,3 +93,30 @@ test("waits for RetryAfter before trying again", (t) => {
     assert.equal(attempts, 2);
   })();
 });
+
+test("backs off after repeated errors and resets after a success", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const attempts: number[] = [];
+  let failing = true;
+  const coalescer = new Coalescer<string>({
+    onError: () => undefined,
+    apply: () => {
+      attempts.push(Date.now());
+      return failing ? Promise.reject(new Error("no access")) : Promise.resolve();
+    },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return (async () => {
+    coalescer.set("x");
+    await settle();
+    t.mock.timers.tick(30_000);
+    await settle();
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.deepEqual(attempts, [0, 30_000, 90_000]);
+    failing = false;
+    t.mock.timers.tick(120_000);
+    await coalescer.idle();
+    assert.equal(attempts.at(-1), 210_000);
+  })();
+});

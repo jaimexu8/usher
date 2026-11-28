@@ -16,6 +16,8 @@ export class RetryAfter extends Error {
 }
 
 const NOTHING = Symbol("nothing");
+const MIN_ERROR_DELAY_MS = 30_000;
+const MAX_ERROR_DELAY_MS = 10 * 60_000;
 
 export class Coalescer<T> {
   readonly #apply: (value: T) => Promise<void>;
@@ -29,6 +31,7 @@ export class Coalescer<T> {
   #running = false;
   #timer: NodeJS.Timeout | undefined;
   #blockedUntil = 0;
+  #errorDelayMs = MIN_ERROR_DELAY_MS;
   #idle: (() => void)[] = [];
 
   constructor(options: CoalescerOptions<T>) {
@@ -112,13 +115,15 @@ export class Coalescer<T> {
       .then(
         () => {
           this.#applied = wanted;
+          this.#errorDelayMs = MIN_ERROR_DELAY_MS;
         },
         (error: unknown) => {
           if (this.#wanted === NOTHING) this.#wanted = wanted;
           if (error instanceof RetryAfter) {
             this.#blockedUntil = this.#now() + error.delayMs;
           } else {
-            this.#blockedUntil = this.#now() + 30_000;
+            this.#blockedUntil = this.#now() + this.#errorDelayMs;
+            this.#errorDelayMs = Math.min(this.#errorDelayMs * 2, MAX_ERROR_DELAY_MS);
             this.#onError(error);
           }
         },
