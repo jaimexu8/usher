@@ -1,0 +1,250 @@
+import { join } from "node:path";
+import {
+  ActivityType,
+  ChannelType,
+  Client,
+  Events,
+  GatewayIntentBits,
+  escapeMarkdown,
+  type PresenceStatusData,
+} from "discord.js";
+import { Coalescer } from "./coalescer.ts";
+import type { Config } from "./config.ts";
+import { commandDefinitions, Commands } from "./discord/commands.ts";
+import { counterName, CounterChannel, isChannelRename } from "./discord/counter.ts";
+import { Faces } from "./discord/faces.ts";
+import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
+import type { Logger } from "./log.ts";
+import { RpcClient } from "./mc/rpc.ts";
+import { MinecraftServer, STOPPING, type Player, type ServerSnapshot } from "./mc/server.ts";
+import { Store } from "./store.ts";
+
+const TOUCH_INTERVAL_MS = 60_000;
+
+interface Presence {
+  status: PresenceStatusData;
+  text: string;
+}
+
+export class Bot {
+  readonly #config: Config;
+  readonly #log: Logger;
+  readonly #store: Store;
+  readonly #client: Client;
+  readonly #rpc: RpcClient;
+  readonly #server: MinecraftServer;
+  #faces: Faces | undefined;
+  #counter: CounterChannel | undefined;
+  #status: StatusMessage | undefined;
+  #presence: Coalescer<Presence> | undefined;
+  #touchTimer: NodeJS.Timeout | undefined;
+  #shuttingDown = false;
+
+  constructor(config: Config, log: Logger) {
+    this.#config = config;
+    this.#log = log;
+    this.#store = new Store(join(config.dataDir, "usher.db"));
+    this.#client = new Client({
+      intents: [GatewayIntentBits.Guilds],
+      allowedMentions: { parse: [] },
+      rest: { rejectOnRateLimit: (data) => isChannelRename(data) },
+    });
+    this.#rpc = new RpcClient({
+      url: config.managementUrl,
+      secret: config.managementSecret,
+      log: log.child("mc"),
+    });
+    this.#server = new MinecraftServer(this.#rpc, log.child("mc"));
+  }
+
+  async start(): Promise<void> {
+    const client = this.#client;
+    const ready = new Promise<Client<true>>((resolve) => client.once(Events.ClientReady, resolve));
+    await client.login(this.#config.discordToken);
+    const readyClient = await ready;
+    this.#log.info(`logged in to Discord as ${readyClient.user.tag}`);
+
+    const guild = await readyClient.guilds.fetch(this.#config.guildId);
+    await this.#checkChannels(readyClient);
+    await guild.commands.set(commandDefinitions());
+
+    const faces = new Faces(readyClient, this.#store, fetch, this.#log.child("faces"));
+    await faces.prune();
+    this.#faces = faces;
+    this.#counter = new CounterChannel(
+      readyClient,
+      this.#config.counterChannelId,
+      this.#log.child("counter"),
+    );
+    this.#status = new StatusMessage(
+      readyClient,
+      this.#config.statusChannelId,
+      this.#store,
+      this.#log.child("status"),
+    );
+    this.#presence = new Coalescer<Presence>({
+      limit: { count: 4, windowMs: 20_000 },
+      equals: (a, b) => a.status === b.status && a.text === b.text,
+      onError: (error) => {
+        this.#log.error("failed to set presence", error);
+      },
+      apply: (presence) => {
+        readyClient.user.setPresence({
+          status: presence.status,
+          activities: [{ type: ActivityType.Custom, name: "status", state: presence.text }],
+        });
+        return Promise.resolve();
+      },
+    });
+
+    const commands = new Commands({
+      server: this.#server,
+      store: this.#store,
+      faces,
+      status: {
+        serverName: this.#config.serverName,
+        javaAddress: this.#config.javaAddress,
+        bedrockAddress: this.#config.bedrockAddress,
+      },
+      adminLog: (text) => {
+        this.#adminLog(text);
+      },
+      log: this.#log.child("commands"),
+    });
+    client.on(Events.InteractionCreate, (interaction) => {
+      if (interaction.guildId !== this.#config.guildId) return;
+      const handled = interaction.isChatInputCommand()
+        ? commands.run(interaction)
+        : interaction.isAutocomplete()
+          ? commands.autocomplete(interaction)
+          : undefined;
+      handled?.catch((error: unknown) => {
+        this.#log.error("interaction failed", error);
+      });
+    });
+
+    this.#wireServer();
+    this.#rpc.start();
+    this.#touchTimer = setInterval(() => {
+      this.#store.touch(this.#server.snapshot.players, Date.now());
+    }, TOUCH_INTERVAL_MS);
+  }
+
+  async stop(): Promise<void> {
+    if (this.#shuttingDown) return;
+    this.#shuttingDown = true;
+    clearInterval(this.#touchTimer);
+    this.#store.touch(this.#server.snapshot.players, Date.now());
+    this.#rpc.stop();
+    this.#counter?.dispose();
+    this.#presence?.dispose();
+    await this.#status?.idle();
+    this.#status?.dispose();
+    await this.#client.destroy();
+    this.#store.close();
+  }
+
+  async #checkChannels(client: Client<true>): Promise<void> {
+    const { counterChannelId, statusChannelId, adminLogChannelId, joinFeedChannelId } =
+      this.#config;
+    const expect = async (id: string, label: string, voice: boolean) => {
+      const channel = await client.channels.fetch(id);
+      if (channel === null || !("guildId" in channel) || channel.guildId !== this.#config.guildId) {
+        throw new Error(`${label} ${id} is not a channel in guild ${this.#config.guildId}`);
+      }
+      const isVoice =
+        channel.type === ChannelType.GuildVoice || channel.type === ChannelType.GuildStageVoice;
+      if (isVoice !== voice || (!voice && !channel.isSendable())) {
+        throw new Error(`${label} ${id} must be a ${voice ? "voice" : "text"} channel`);
+      }
+    };
+    await expect(counterChannelId, "COUNTER_CHANNEL_ID", true);
+    await expect(statusChannelId, "STATUS_CHANNEL_ID", false);
+    if (adminLogChannelId !== undefined)
+      await expect(adminLogChannelId, "ADMIN_LOG_CHANNEL_ID", false);
+    if (joinFeedChannelId !== undefined)
+      await expect(joinFeedChannelId, "JOIN_FEED_CHANNEL_ID", false);
+  }
+
+  #wireServer(): void {
+    const server = this.#server;
+    server.on("sync", (snapshot) => {
+      this.#store.reconcile(snapshot.players, Date.now());
+      this.#render();
+      for (const player of snapshot.players) this.#refreshFace(player);
+    });
+    server.on("joined", (player) => {
+      this.#store.recordJoin(player, Date.now());
+      this.#render();
+      this.#refreshFace(player, true);
+      this.#feed(player, "joined the game");
+    });
+    server.on("left", (player) => {
+      this.#store.recordLeave(player, Date.now());
+      this.#render();
+      this.#feed(player, "left the game");
+    });
+    server.on("started", () => {
+      this.#adminLog("Minecraft server is online.");
+    });
+    server.on("stopping", () => {
+      this.#adminLog("Minecraft server is stopping.");
+    });
+    server.on("offline", (reason) => {
+      if (this.#shuttingDown) return;
+      this.#store.closeAllSessions(Date.now());
+      this.#render();
+      if (reason !== STOPPING) this.#adminLog(`Cannot reach the Minecraft server: ${reason}`);
+    });
+  }
+
+  #refreshFace(player: Player, force = false): void {
+    void this.#faces?.refresh(player, force).then((changed) => {
+      if (changed) this.#render();
+    });
+  }
+
+  #statusContext(): StatusContext {
+    return {
+      serverName: this.#config.serverName,
+      javaAddress: this.#config.javaAddress,
+      bedrockAddress: this.#config.bedrockAddress,
+      face: (player) => this.#faces?.emoji(player) ?? "",
+      sessionStart: (player) => this.#store.getPlayer(player.id)?.sessionStart,
+    };
+  }
+
+  #render(): void {
+    if (this.#shuttingDown) return;
+    const snapshot: ServerSnapshot = this.#server.snapshot;
+    this.#counter?.update(snapshot);
+    this.#status?.update(renderStatus(snapshot, this.#statusContext()));
+    this.#presence?.set({
+      status: snapshot.online ? "online" : "idle",
+      text: counterName(snapshot),
+    });
+  }
+
+  #feed(player: Player, verb: string): void {
+    const channelId = this.#config.joinFeedChannelId;
+    if (channelId === undefined) return;
+    const face = this.#faces?.emoji(player) ?? "";
+    this.#send(channelId, `${face} **${escapeMarkdown(player.name)}** ${verb}`);
+  }
+
+  #adminLog(text: string): void {
+    const channelId = this.#config.adminLogChannelId;
+    this.#log.info(`admin log: ${text}`);
+    if (channelId !== undefined) this.#send(channelId, text);
+  }
+
+  #send(channelId: string, content: string): void {
+    void (async () => {
+      const channel = await this.#client.channels.fetch(channelId);
+      if (channel?.isSendable() !== true) throw new Error(`cannot send to channel ${channelId}`);
+      await channel.send({ content, allowedMentions: { parse: [] } });
+    })().catch((error: unknown) => {
+      this.#log.error(`failed to post to ${channelId}`, error);
+    });
+  }
+}

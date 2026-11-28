@@ -1,0 +1,22 @@
+name: usher
+
+services:
+  usher:
+    build: .
+    image: usher:local
+    container_name: usher
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    networks: [mc]
+
+networks:
+  mc:
+    external: true
+    name: trapaholics_mc
