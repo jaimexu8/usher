@@ -25,7 +25,7 @@ export interface StatusContext {
   sessionStart: (player: Player) => number | undefined;
 }
 
-export function playerLine(player: Player, context: StatusContext): string {
+function playerLine(player: Player, context: StatusContext): string {
   const start = context.sessionStart(player);
   const since =
     start === undefined ? "" : ` - on since ${time(new Date(start), TimestampStyles.RelativeTime)}`;

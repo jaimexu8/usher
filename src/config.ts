@@ -1,3 +1,5 @@
+import { DEFAULT_PLAYER_LOG_CHANNEL, normalizeChannelName } from "./discord/player-log.ts";
+
 export interface Config {
   discordToken: string;
   guildId: string;
@@ -5,6 +7,7 @@ export interface Config {
   statusChannelId: string;
   adminLogChannelId: string | undefined;
   joinFeedChannelId: string | undefined;
+  playerLogChannelName: string;
   managementUrl: string;
   managementSecret: string;
   serverName: string;
@@ -53,6 +56,14 @@ export function loadConfig(env: Env): Config {
   if (!/^[A-Za-z0-9]{40}$/.test(managementSecret)) {
     throw new ConfigError("MC_MANAGEMENT_SECRET must be 40 letters or digits");
   }
+  const rawPlayerLogChannelName = optional(env, "PLAYER_LOG_CHANNEL_NAME");
+  const playerLogChannelName =
+    rawPlayerLogChannelName === undefined
+      ? DEFAULT_PLAYER_LOG_CHANNEL
+      : normalizeChannelName(rawPlayerLogChannelName);
+  if (playerLogChannelName === "") {
+    throw new ConfigError("PLAYER_LOG_CHANNEL_NAME must not be empty");
+  }
   return {
     discordToken: required(env, "DISCORD_TOKEN"),
     guildId: requiredId(env, "DISCORD_GUILD_ID"),
@@ -60,6 +71,7 @@ export function loadConfig(env: Env): Config {
     statusChannelId: requiredId(env, "STATUS_CHANNEL_ID"),
     adminLogChannelId: optionalId(env, "ADMIN_LOG_CHANNEL_ID"),
     joinFeedChannelId: optionalId(env, "JOIN_FEED_CHANNEL_ID"),
+    playerLogChannelName,
     managementUrl,
     managementSecret,
     serverName: optional(env, "SERVER_NAME") ?? "Minecraft",

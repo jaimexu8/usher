@@ -5,7 +5,6 @@ import {
   Client,
   Events,
   GatewayIntentBits,
-  escapeMarkdown,
   type PresenceStatusData,
 } from "discord.js";
 import { Coalescer } from "./coalescer.ts";
@@ -13,6 +12,7 @@ import type { Config } from "./config.ts";
 import { commandDefinitions, Commands } from "./discord/commands.ts";
 import { counterName, CounterChannel, isChannelRename } from "./discord/counter.ts";
 import { Faces } from "./discord/faces.ts";
+import { createPlayerLogChannelResolver, PlayerLog } from "./discord/player-log.ts";
 import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
 import type { Logger } from "./log.ts";
 import { RpcClient } from "./mc/rpc.ts";
@@ -36,6 +36,7 @@ export class Bot {
   #faces: Faces | undefined;
   #counter: CounterChannel | undefined;
   #status: StatusMessage | undefined;
+  #playerLog: PlayerLog | undefined;
   #presence: Coalescer<Presence> | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #shuttingDown = false;
@@ -82,6 +83,17 @@ export class Bot {
       this.#store,
       this.#log.child("status"),
     );
+    this.#playerLog = new PlayerLog({
+      channel: createPlayerLogChannelResolver(readyClient, this.#config.guildId, {
+        channelId: this.#config.joinFeedChannelId,
+        channelName: this.#config.playerLogChannelName,
+      }),
+      channelLabel: this.#config.joinFeedChannelId ?? `#${this.#config.playerLogChannelName}`,
+      face: (player) => faces.emoji(player),
+      prepareFace: (player, event) => this.#refreshFace(player, event === "joined"),
+      log: this.#log.child("player-log"),
+    });
+    await this.#playerLog.verify();
     this.#presence = new Coalescer<Presence>({
       limit: { count: 4, windowMs: 20_000 },
       equals: (a, b) => a.status === b.status && a.text === b.text,
@@ -140,6 +152,8 @@ export class Bot {
     this.#presence?.dispose();
     await this.#status?.idle();
     this.#status?.dispose();
+    await this.#playerLog?.idle();
+    this.#playerLog?.dispose();
     await this.#client.destroy();
     this.#store.close();
   }
@@ -171,18 +185,17 @@ export class Bot {
     server.on("sync", (snapshot) => {
       this.#store.reconcile(snapshot.players, Date.now());
       this.#render();
-      for (const player of snapshot.players) this.#refreshFace(player);
+      for (const player of snapshot.players) void this.#refreshFace(player);
     });
     server.on("joined", (player) => {
       this.#store.recordJoin(player, Date.now());
       this.#render();
-      this.#refreshFace(player, true);
-      this.#feed(player, "joined the game");
+      this.#playerLog?.record(player, "joined");
     });
     server.on("left", (player) => {
       this.#store.recordLeave(player, Date.now());
       this.#render();
-      this.#feed(player, "left the game");
+      this.#playerLog?.record(player, "left");
     });
     server.on("started", () => {
       this.#adminLog("Minecraft server is online.");
@@ -198,10 +211,9 @@ export class Bot {
     });
   }
 
-  #refreshFace(player: Player, force = false): void {
-    void this.#faces?.refresh(player, force).then((changed) => {
-      if (changed) this.#render();
-    });
+  async #refreshFace(player: Player, force = false): Promise<void> {
+    const changed = await this.#faces?.refresh(player, force);
+    if (changed === true) this.#render();
   }
 
   #statusContext(): StatusContext {
@@ -223,13 +235,6 @@ export class Bot {
       status: snapshot.online ? "online" : "idle",
       text: counterName(snapshot),
     });
-  }
-
-  #feed(player: Player, verb: string): void {
-    const channelId = this.#config.joinFeedChannelId;
-    if (channelId === undefined) return;
-    const face = this.#faces?.emoji(player) ?? "";
-    this.#send(channelId, `${face} **${escapeMarkdown(player.name)}** ${verb}`);
   }
 
   #adminLog(text: string): void {

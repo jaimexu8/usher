@@ -103,8 +103,14 @@ const env = {
 test("config loads with defaults and rejects bad values", () => {
   const config = loadConfig({ ...env, ADMIN_LOG_CHANNEL_ID: "" });
   assert.equal(config.adminLogChannelId, undefined);
+  assert.equal(config.playerLogChannelName, "player-log");
   assert.equal(config.serverName, "Minecraft");
   assert.equal(config.dataDir, "data");
+  assert.equal(
+    loadConfig({ ...env, PLAYER_LOG_CHANNEL_NAME: " #Player-Log " }).playerLogChannelName,
+    "player-log",
+  );
+  assert.throws(() => loadConfig({ ...env, PLAYER_LOG_CHANNEL_NAME: "###" }), ConfigError);
   assert.throws(() => loadConfig({ ...env, DISCORD_TOKEN: undefined }), ConfigError);
   assert.throws(() => loadConfig({ ...env, STATUS_CHANNEL_ID: "#status" }), /Discord ID/);
   assert.throws(() => loadConfig({ ...env, MC_MANAGEMENT_SECRET: "short" }), /40 letters/);

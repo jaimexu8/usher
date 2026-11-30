@@ -3,7 +3,7 @@ import { Coalescer, RetryAfter } from "../coalescer.ts";
 import type { Logger } from "../log.ts";
 import type { ServerSnapshot } from "../mc/server.ts";
 
-export const RENAME_LIMIT = { count: 2, windowMs: 10 * 60_000 };
+const RENAME_LIMIT = { count: 2, windowMs: 10 * 60_000 };
 
 export function counterName(snapshot: ServerSnapshot): string {
   if (!snapshot.online) return "Server offline";

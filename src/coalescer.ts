@@ -2,7 +2,6 @@ export interface CoalescerOptions<T> {
   apply: (value: T) => Promise<void>;
   equals?: (a: T, b: T) => boolean;
   limit?: { count: number; windowMs: number };
-  now?: () => number;
   onError: (error: unknown) => void;
 }
 
@@ -23,7 +22,6 @@ export class Coalescer<T> {
   readonly #apply: (value: T) => Promise<void>;
   readonly #equals: (a: T, b: T) => boolean;
   readonly #limit: { count: number; windowMs: number } | undefined;
-  readonly #now: () => number;
   readonly #onError: (error: unknown) => void;
   readonly #history: number[] = [];
   #wanted: T | typeof NOTHING = NOTHING;
@@ -38,17 +36,12 @@ export class Coalescer<T> {
     this.#apply = options.apply;
     this.#equals = options.equals ?? Object.is;
     this.#limit = options.limit;
-    this.#now = options.now ?? Date.now;
     this.#onError = options.onError;
   }
 
   set(value: T): void {
     this.#wanted = value;
     this.#pump();
-  }
-
-  forget(): void {
-    this.#applied = NOTHING;
   }
 
   idle(): Promise<void> {
@@ -73,7 +66,7 @@ export class Coalescer<T> {
   }
 
   #waitMs(): number {
-    const now = this.#now();
+    const now = Date.now();
     let wait = Math.max(0, this.#blockedUntil - now);
     const limit = this.#limit;
     if (limit !== undefined) {
@@ -110,7 +103,7 @@ export class Coalescer<T> {
     }
     this.#wanted = NOTHING;
     this.#running = true;
-    this.#history.push(this.#now());
+    this.#history.push(Date.now());
     this.#apply(wanted)
       .then(
         () => {
@@ -120,9 +113,9 @@ export class Coalescer<T> {
         (error: unknown) => {
           if (this.#wanted === NOTHING) this.#wanted = wanted;
           if (error instanceof RetryAfter) {
-            this.#blockedUntil = this.#now() + error.delayMs;
+            this.#blockedUntil = Date.now() + error.delayMs;
           } else {
-            this.#blockedUntil = this.#now() + this.#errorDelayMs;
+            this.#blockedUntil = Date.now() + this.#errorDelayMs;
             this.#errorDelayMs = Math.min(this.#errorDelayMs * 2, MAX_ERROR_DELAY_MS);
             this.#onError(error);
           }

@@ -27,7 +27,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function parsePlayer(value: unknown): Player | undefined {
+function parsePlayer(value: unknown): Player | undefined {
   if (!isRecord(value)) return undefined;
   const { id, name } = value;
   if (typeof id !== "string" || typeof name !== "string") return undefined;
