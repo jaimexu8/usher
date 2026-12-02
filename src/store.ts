@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { AnnouncementLedger, Announcements } from "./discord/player-log.ts";
 import type { Player } from "./mc/server.ts";
 
 export interface PlayerStats {
@@ -40,6 +41,12 @@ CREATE TABLE IF NOT EXISTS emojis (
   emoji_id TEXT NOT NULL,
   emoji_name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS announcements (
+  player_id TEXT PRIMARY KEY,
+  joined_at INTEGER,
+  died_at INTEGER,
+  leave_pending INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -68,7 +75,7 @@ function toStats(row: PlayerRow): PlayerStats {
   };
 }
 
-export class Store {
+export class Store implements AnnouncementLedger {
   readonly #db: DatabaseSync;
 
   constructor(path: string) {
@@ -231,6 +238,31 @@ export class Store {
       emoji_name: string;
     }[];
     return rows.map((row) => ({ hash: row.skin_hash, id: row.emoji_id, name: row.emoji_name }));
+  }
+
+  getAnnouncements(playerId: string): Announcements {
+    const row = this.#db
+      .prepare("SELECT joined_at, died_at, leave_pending FROM announcements WHERE player_id = ?")
+      .get(playerId) as
+      { joined_at: number | null; died_at: number | null; leave_pending: number } | undefined;
+    return {
+      joinedAt: row?.joined_at ?? undefined,
+      diedAt: row?.died_at ?? undefined,
+      leavePending: row?.leave_pending === 1,
+    };
+  }
+
+  setAnnouncements(playerId: string, value: Announcements): void {
+    this.#db
+      .prepare(
+        `INSERT INTO announcements (player_id, joined_at, died_at, leave_pending)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (player_id) DO UPDATE SET
+           joined_at = excluded.joined_at,
+           died_at = excluded.died_at,
+           leave_pending = excluded.leave_pending`,
+      )
+      .run(playerId, value.joinedAt ?? null, value.diedAt ?? null, value.leavePending ? 1 : 0);
   }
 
   getValue(key: string): string | undefined {

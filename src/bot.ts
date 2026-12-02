@@ -17,6 +17,7 @@ import { Faces } from "./discord/faces.ts";
 import { createPlayerLogChannelResolver, PlayerLog } from "./discord/player-log.ts";
 import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
 import type { Logger } from "./log.ts";
+import { LogTailer, parseDeathLine } from "./mc/death-log.ts";
 import { LagMonitor } from "./mc/lag-monitor.ts";
 import { sendRconCommand } from "./mc/rcon.ts";
 import { RpcClient } from "./mc/rpc.ts";
@@ -43,6 +44,7 @@ export class Bot {
   #playerLog: PlayerLog | undefined;
   #presence: Coalescer<Presence> | undefined;
   #lagMonitor: LagMonitor | undefined;
+  #deathLog: LogTailer | undefined;
   #alertHttp: HttpServer | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #shuttingDown = false;
@@ -96,7 +98,8 @@ export class Bot {
       }),
       channelLabel: this.#config.joinFeedChannelId ?? `#${this.#config.playerLogChannelName}`,
       face: (player) => faces.emoji(player),
-      prepareFace: (player, event) => this.#refreshFace(player, event === "joined"),
+      prepareFace: (player, event) => this.#refreshFace(player, event.type === "joined"),
+      ledger: this.#store,
       log: this.#log.child("player-log"),
     });
     await this.#playerLog.verify();
@@ -170,6 +173,16 @@ export class Bot {
     this.#wireServer();
     this.#rpc.start();
     this.#lagMonitor?.start();
+    if (this.#config.serverLogPath !== undefined) {
+      this.#deathLog = new LogTailer({
+        path: this.#config.serverLogPath,
+        onLine: (line) => {
+          this.#onLogLine(line);
+        },
+        log: this.#log.child("deaths"),
+      });
+      await this.#deathLog.start();
+    }
     if (this.#config.alertHttp !== undefined) {
       if (this.#config.adminLogChannelId === undefined) {
         throw new Error("ALERT_TOKEN requires ADMIN_LOG_CHANNEL_ID");
@@ -190,6 +203,7 @@ export class Bot {
     this.#shuttingDown = true;
     clearInterval(this.#touchTimer);
     this.#lagMonitor?.stop();
+    this.#deathLog?.stop();
     const alertHttp = this.#alertHttp;
     this.#alertHttp = undefined;
     if (alertHttp !== undefined) {
@@ -244,12 +258,12 @@ export class Bot {
     server.on("joined", (player) => {
       this.#store.recordJoin(player, Date.now());
       this.#render();
-      this.#playerLog?.record(player, "joined");
+      this.#playerLog?.record(player, { type: "joined" }, Date.now());
     });
     server.on("left", (player) => {
       this.#store.recordLeave(player, Date.now());
       this.#render();
-      this.#playerLog?.record(player, "left");
+      this.#playerLog?.record(player, { type: "left" }, Date.now());
     });
     server.on("started", () => {
       this.#adminLog("Minecraft server is online.");
@@ -263,6 +277,18 @@ export class Bot {
       this.#render();
       if (reason !== STOPPING) this.#adminLog(`Cannot reach the Minecraft server: ${reason}`);
     });
+  }
+
+  #onLogLine(line: string): void {
+    const death = parseDeathLine(line);
+    if (death === undefined) return;
+    const player = this.#server.findOnline(death.name) ?? this.#store.findPlayer(death.name);
+    if (player === undefined) return;
+    this.#playerLog?.record(
+      { id: player.id, name: player.name },
+      { type: "died", cause: death.cause },
+      Date.now(),
+    );
   }
 
   async #refreshFace(player: Player, force = false): Promise<void> {

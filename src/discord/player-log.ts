@@ -10,7 +10,22 @@ import type { Player } from "../mc/server.ts";
 
 export const DEFAULT_PLAYER_LOG_CHANNEL = "player-log";
 
-export type PlayerLogEvent = "joined" | "left";
+export const JOIN_ANNOUNCE_COOLDOWN_MS = 6 * 60 * 60 * 1_000;
+export const DEATH_ANNOUNCE_COOLDOWN_MS = 10 * 60 * 1_000;
+
+export type PlayerLogEvent =
+  { type: "joined" } | { type: "left" } | { type: "died"; cause: string };
+
+export interface Announcements {
+  joinedAt: number | undefined;
+  diedAt: number | undefined;
+  leavePending: boolean;
+}
+
+export interface AnnouncementLedger {
+  getAnnouncements(playerId: string): Announcements;
+  setAnnouncements(playerId: string, value: Announcements): void;
+}
 
 export interface ChannelCandidate {
   readonly id: string;
@@ -35,6 +50,7 @@ export interface PlayerLogDeps {
   channelLabel: string;
   face: (player: Player) => string;
   prepareFace?: (player: Player, event: PlayerLogEvent) => Promise<void>;
+  ledger: AnnouncementLedger;
   log: Logger;
 }
 
@@ -42,10 +58,44 @@ export function normalizeChannelName(name: string): string {
   return name.trim().replace(/^#+/, "").toLowerCase();
 }
 
+export function gateAnnouncement(
+  previous: Announcements,
+  event: PlayerLogEvent,
+  at: number,
+): { post: boolean; next: Announcements } {
+  switch (event.type) {
+    case "joined": {
+      const post =
+        previous.joinedAt === undefined || at - previous.joinedAt >= JOIN_ANNOUNCE_COOLDOWN_MS;
+      return {
+        post,
+        next: { ...previous, joinedAt: post ? at : previous.joinedAt, leavePending: post },
+      };
+    }
+    case "left":
+      return { post: previous.leavePending, next: { ...previous, leavePending: false } };
+    case "died": {
+      const post =
+        previous.diedAt === undefined || at - previous.diedAt >= DEATH_ANNOUNCE_COOLDOWN_MS;
+      return { post, next: { ...previous, diedAt: post ? at : previous.diedAt } };
+    }
+  }
+}
+
+function describe(event: PlayerLogEvent): string {
+  switch (event.type) {
+    case "joined":
+      return "joined the game";
+    case "left":
+      return "left the game";
+    case "died":
+      return escapeMarkdown(event.cause);
+  }
+}
+
 export function formatPlayerLog(player: Player, event: PlayerLogEvent, face: string): string {
-  const verb = event === "joined" ? "joined the game" : "left the game";
   const prefix = face === "" ? "" : `${face} `;
-  return `${prefix}**${escapeMarkdown(player.name)}** ${verb}`;
+  return `${prefix}**${escapeMarkdown(player.name)}** ${describe(event)}`;
 }
 
 export function findTextChannelByName<T extends ChannelCandidate>(
@@ -135,6 +185,7 @@ export class PlayerLog {
   readonly #channelLabel: string;
   readonly #face: (player: Player) => string;
   readonly #prepareFace: ((player: Player, event: PlayerLogEvent) => Promise<void>) | undefined;
+  readonly #ledger: AnnouncementLedger;
   readonly #log: Logger;
   #tail: Promise<void> = Promise.resolve();
   #disposed = false;
@@ -144,6 +195,7 @@ export class PlayerLog {
     this.#channelLabel = deps.channelLabel;
     this.#face = deps.face;
     this.#prepareFace = deps.prepareFace;
+    this.#ledger = deps.ledger;
     this.#log = deps.log;
   }
 
@@ -151,16 +203,19 @@ export class PlayerLog {
     const channel = await this.#channel.resolve();
     if (channel === undefined) {
       this.#log.warn(
-        `text channel ${this.#channelLabel} not found; player joins and leaves will not be logged until it exists`,
+        `text channel ${this.#channelLabel} not found; player events will not be logged until it exists`,
       );
       return;
     }
     const label = channel.name === undefined ? channel.id : `#${channel.name} (${channel.id})`;
-    this.#log.info(`logging player joins and leaves to ${label}`);
+    this.#log.info(`logging player events to ${label}`);
   }
 
-  record(player: Player, event: PlayerLogEvent): void {
+  record(player: Player, event: PlayerLogEvent, at: number): void {
     if (this.#disposed) return;
+    const { post, next } = gateAnnouncement(this.#ledger.getAnnouncements(player.id), event, at);
+    this.#ledger.setAnnouncements(player.id, next);
+    if (!post) return;
     const prepared = this.#prepareFace?.(player, event).catch((error: unknown) => {
       this.#log.warn(`failed to prepare face for ${player.name}: ${String(error)}`);
     });
@@ -170,7 +225,7 @@ export class PlayerLog {
       await this.#post(player, event);
     };
     this.#tail = this.#tail.then(run, run).catch((error: unknown) => {
-      this.#log.error(`failed to log ${player.name} (${event})`, error);
+      this.#log.error(`failed to log ${player.name} (${event.type})`, error);
     });
   }
 
@@ -188,7 +243,7 @@ export class PlayerLog {
       const channel = await this.#channel.resolve();
       if (channel === undefined) {
         this.#log.warn(
-          `cannot log ${player.name} (${event}): text channel ${this.#channelLabel} not found`,
+          `cannot log ${player.name} (${event.type}): text channel ${this.#channelLabel} not found`,
         );
         return;
       }

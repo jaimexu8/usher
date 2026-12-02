@@ -18,6 +18,7 @@ export interface Config {
   managementSecret: string;
   rcon: { host: string; port: number; password: string } | undefined;
   sparkActivityPath: string | undefined;
+  serverLogPath: string | undefined;
   tpsAlertThreshold: number;
   tpsCheckIntervalMs: number;
   tpsAlertCooldownMs: number;
@@ -114,6 +115,7 @@ export function loadConfig(env: Env): Config {
         ? undefined
         : { host: rconHost, port: rconPort, password: rconPassword },
     sparkActivityPath: optional(env, "SPARK_ACTIVITY_PATH"),
+    serverLogPath: optional(env, "MC_LOG_PATH"),
     tpsAlertThreshold,
     tpsCheckIntervalMs,
     tpsAlertCooldownMs,

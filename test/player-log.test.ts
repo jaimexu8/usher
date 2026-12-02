@@ -4,17 +4,23 @@ import { ChannelType, RESTJSONErrorCodes } from "discord.js";
 import {
   findTextChannelByName,
   formatPlayerLog,
+  gateAnnouncement,
   normalizeChannelName,
   PlayerLog,
   type ChannelCandidate,
+  type Announcements,
   type ChannelResolver,
+  type PlayerLogEvent,
   type SendableChannel,
 } from "../src/discord/player-log.ts";
 import { silentLogger } from "../src/log.ts";
 import type { Player } from "../src/mc/server.ts";
+import { Store } from "../src/store.ts";
 
 const alex: Player = { id: "a", name: "Alex" };
 const bedrock: Player = { id: "b", name: ".Bedrock_Guy" };
+const JOINED = { type: "joined" } as const;
+const LEFT = { type: "left" } as const;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -28,18 +34,22 @@ function deferred<T = void>() {
 
 test("formats join and leave messages with skin face and escaped username", () => {
   assert.equal(
-    formatPlayerLog(alex, "joined", "<:s_abc:123>"),
+    formatPlayerLog(alex, JOINED, "<:s_abc:123>"),
     "<:s_abc:123> **Alex** joined the game",
   );
   assert.equal(
-    formatPlayerLog(bedrock, "left", "<:s_def:456>"),
+    formatPlayerLog(bedrock, LEFT, "<:s_def:456>"),
     "<:s_def:456> **.Bedrock\\_Guy** left the game",
   );
   assert.equal(
-    formatPlayerLog(alex, "joined", ":bust_in_silhouette:"),
+    formatPlayerLog(alex, JOINED, ":bust_in_silhouette:"),
     ":bust_in_silhouette: **Alex** joined the game",
   );
-  assert.equal(formatPlayerLog(alex, "left", ""), "**Alex** left the game");
+  assert.equal(formatPlayerLog(alex, LEFT, ""), "**Alex** left the game");
+  assert.equal(
+    formatPlayerLog(alex, { type: "died", cause: "was slain by XsisT_" }, "<:s_abc:123>"),
+    "<:s_abc:123> **Alex** was slain by XsisT\\_",
+  );
 });
 
 test("normalizes channel names", () => {
@@ -95,17 +105,18 @@ test("waits for skin face preparation and keeps join/leave order", async () => {
     channelLabel: "#player-log",
     face: (player) => faces.get(player.id) ?? ":bust_in_silhouette:",
     prepareFace: async (player, event) => {
-      prepareCalls.push(`${player.name}:${event}`);
-      if (event === "joined") {
+      prepareCalls.push(`${player.name}:${event.type}`);
+      if (event.type === "joined") {
         await joinFaceReady.promise;
         faces.set(player.id, "<:s_alex:999>");
       }
     },
+    ledger: new Store(":memory:"),
     log: silentLogger,
   });
 
-  log.record(alex, "joined");
-  log.record(alex, "left");
+  log.record(alex, JOINED, 0);
+  log.record(alex, LEFT, 1);
 
   // Both preparations start immediately, while neither message is sent until join's face is ready.
   assert.deepEqual(prepareCalls, ["Alex:joined", "Alex:left"]);
@@ -141,11 +152,12 @@ test("still logs if face preparation fails and recovers from send errors", async
     channelLabel: "#player-log",
     face: () => ":bust_in_silhouette:",
     prepareFace: () => Promise.reject(new Error("mojang down")),
+    ledger: new Store(":memory:"),
     log: silentLogger,
   });
 
-  log.record(alex, "joined");
-  log.record(alex, "left");
+  log.record(alex, JOINED, 0);
+  log.record(alex, LEFT, 1);
   await log.idle();
 
   assert.deepEqual(sent, [":bust_in_silhouette: **Alex** left the game"]);
@@ -182,10 +194,11 @@ test("invalidates cached channel and retries once on UnknownChannel", async () =
     channel: resolver,
     channelLabel: "#player-log",
     face: () => "<:s_alex:1>",
+    ledger: new Store(":memory:"),
     log: silentLogger,
   });
 
-  log.record(alex, "joined");
+  log.record(alex, JOINED, 0);
   await log.idle();
 
   assert.equal(invalidated, 1);
@@ -215,16 +228,111 @@ test("skips gracefully when channel is missing and logs once it exists", async (
     },
     channelLabel: "#player-log",
     face: () => "<:s_alex:1>",
+    ledger: new Store(":memory:"),
     log: silentLogger,
   });
 
   await log.verify();
-  log.record(alex, "joined");
+  log.record(alex, JOINED, 0);
   await log.idle();
   assert.deepEqual(sent, []);
 
   available = true;
-  log.record(alex, "left");
+  log.record(alex, LEFT, 1);
   await log.idle();
   assert.deepEqual(sent, ["<:s_alex:1> **Alex** left the game"]);
+});
+
+const HOUR = 60 * 60 * 1_000;
+const MINUTE = 60 * 1_000;
+
+function runGate(events: [PlayerLogEvent, number][]): boolean[] {
+  let state: Announcements = { joinedAt: undefined, diedAt: undefined, leavePending: false };
+  return events.map(([event, at]) => {
+    const { post, next } = gateAnnouncement(state, event, at);
+    state = next;
+    return post;
+  });
+}
+
+test("announces a join at most once per 6 hours and only leaves of announced joins", () => {
+  assert.deepEqual(
+    runGate([
+      [JOINED, 0],
+      [LEFT, 1 * HOUR],
+      [JOINED, 3 * HOUR],
+      [LEFT, 10 * HOUR],
+      [JOINED, 10 * HOUR + MINUTE],
+      [LEFT, 11 * HOUR],
+    ]),
+    [true, true, false, false, true, true],
+  );
+  assert.deepEqual(
+    runGate([
+      [JOINED, 0],
+      [JOINED, 6 * HOUR - 1],
+      [JOINED, 6 * HOUR],
+    ]),
+    [true, false, true],
+  );
+});
+
+test("announces deaths at most once per 10 minutes, independent of joins", () => {
+  const died = (cause: string): PlayerLogEvent => ({ type: "died", cause });
+  assert.deepEqual(
+    runGate([
+      [JOINED, 0],
+      [died("drowned"), MINUTE],
+      [died("was shot by Skeleton"), 5 * MINUTE],
+      [died("fell from a high place"), 11 * MINUTE - 1],
+      [died("fell from a high place"), 11 * MINUTE],
+      [LEFT, 12 * MINUTE],
+    ]),
+    [true, true, false, false, true, true],
+  );
+});
+
+test("throttle state persists in the store and is tracked per player", async () => {
+  const store = new Store(":memory:");
+  const sent: string[] = [];
+  const make = () =>
+    new PlayerLog({
+      channel: {
+        invalidate: () => undefined,
+        resolve: () =>
+          Promise.resolve({
+            id: "1",
+            send: (options) => {
+              sent.push(options.content);
+              return Promise.resolve();
+            },
+          }),
+      },
+      channelLabel: "#player-log",
+      face: () => "",
+      ledger: store,
+      log: silentLogger,
+    });
+
+  const first = make();
+  first.record(alex, JOINED, 0);
+  first.record(bedrock, JOINED, HOUR);
+  await first.idle();
+
+  const restarted = make();
+  restarted.record(alex, JOINED, 2 * HOUR);
+  restarted.record(alex, LEFT, 3 * HOUR);
+  restarted.record(bedrock, LEFT, 3 * HOUR);
+  await restarted.idle();
+
+  assert.deepEqual(sent, [
+    "**Alex** joined the game",
+    "**.Bedrock\\_Guy** joined the game",
+    "**.Bedrock\\_Guy** left the game",
+  ]);
+  assert.deepEqual(store.getAnnouncements("a"), {
+    joinedAt: 0,
+    diedAt: undefined,
+    leavePending: false,
+  });
 });
