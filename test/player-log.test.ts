@@ -3,15 +3,17 @@ import { test } from "node:test";
 import { ChannelType, RESTJSONErrorCodes } from "discord.js";
 import {
   findTextChannelByName,
+  normalizeChannelName,
+  type ChannelCandidate,
+  type ChannelResolver,
+  type SendableChannel,
+} from "../src/discord/channels.ts";
+import {
   formatPlayerLog,
   gateAnnouncement,
-  normalizeChannelName,
   PlayerLog,
-  type ChannelCandidate,
   type Announcements,
-  type ChannelResolver,
   type PlayerLogEvent,
-  type SendableChannel,
 } from "../src/discord/player-log.ts";
 import { silentLogger } from "../src/log.ts";
 import type { Player } from "../src/mc/server.ts";
@@ -87,7 +89,7 @@ test("finds the sendable text channel matching a name", () => {
 
 test("waits for skin face preparation and keeps join/leave order", async () => {
   const faces = new Map<string, string>();
-  const sent: { content: string; allowedMentions: { parse: [] } }[] = [];
+  const sent: Parameters<SendableChannel["send"]>[0][] = [];
   const joinFaceReady = deferred();
   const prepareCalls: string[] = [];
 

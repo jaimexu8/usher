@@ -6,6 +6,8 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  type Guild,
+  type GuildMember,
   type PresenceStatusData,
 } from "discord.js";
 import { startAlertHttp } from "./alert-http.ts";
@@ -14,7 +16,9 @@ import type { Config } from "./config.ts";
 import { commandDefinitions, Commands } from "./discord/commands.ts";
 import { counterName, CounterChannel, isChannelRename } from "./discord/counter.ts";
 import { Faces } from "./discord/faces.ts";
-import { createPlayerLogChannelResolver, PlayerLog } from "./discord/player-log.ts";
+import { createTextChannelResolver } from "./discord/channels.ts";
+import { memberHandle, Membership, roleAssigner } from "./discord/members.ts";
+import { PlayerLog } from "./discord/player-log.ts";
 import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
 import type { Logger } from "./log.ts";
 import { LogTailer, parseDeathLine } from "./mc/death-log.ts";
@@ -42,6 +46,7 @@ export class Bot {
   #counter: CounterChannel | undefined;
   #status: StatusMessage | undefined;
   #playerLog: PlayerLog | undefined;
+  #membership: Membership | undefined;
   #presence: Coalescer<Presence> | undefined;
   #lagMonitor: LagMonitor | undefined;
   #deathLog: LogTailer | undefined;
@@ -54,7 +59,7 @@ export class Bot {
     this.#log = log;
     this.#store = new Store(join(config.dataDir, "usher.db"));
     this.#client = new Client({
-      intents: [GatewayIntentBits.Guilds],
+      intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
       allowedMentions: { parse: [] },
       rest: { rejectOnRateLimit: (data) => isChannelRename(data) },
     });
@@ -92,7 +97,7 @@ export class Bot {
       this.#log.child("status"),
     );
     this.#playerLog = new PlayerLog({
-      channel: createPlayerLogChannelResolver(readyClient, this.#config.guildId, {
+      channel: createTextChannelResolver(readyClient, this.#config.guildId, {
         channelId: this.#config.joinFeedChannelId,
         channelName: this.#config.playerLogChannelName,
       }),
@@ -103,6 +108,7 @@ export class Bot {
       log: this.#log.child("player-log"),
     });
     await this.#playerLog.verify();
+    await this.#startMembership(readyClient, guild);
     this.#presence = new Coalescer<Presence>({
       limit: { count: 4, windowMs: 20_000 },
       equals: (a, b) => a.status === b.status && a.text === b.text,
@@ -222,8 +228,34 @@ export class Bot {
     this.#status?.dispose();
     await this.#playerLog?.idle();
     this.#playerLog?.dispose();
+    await this.#membership?.idle();
     await this.#client.destroy();
     this.#store.close();
+  }
+
+  async #startMembership(client: Client<true>, guild: Guild): Promise<void> {
+    const membership = new Membership({
+      ledger: this.#store,
+      welcome: createTextChannelResolver(client, guild.id, {
+        channelId: undefined,
+        channelName: this.#config.welcomeChannelName,
+      }),
+      welcomeLabel: `#${this.#config.welcomeChannelName}`,
+      joinRoleId: this.#config.joinRoleId,
+      canAssign: roleAssigner(guild),
+      log: this.#log.child("members"),
+    });
+    this.#membership = membership;
+    await membership.verify(guild);
+    const ours = (member: GuildMember) => member.guild.id === guild.id && !this.#shuttingDown;
+    client.on(Events.GuildMemberAdd, (member) => {
+      if (ours(member)) void membership.joined(memberHandle(member));
+    });
+    client.on(Events.GuildMemberUpdate, (_old, member) => {
+      if (ours(member)) void membership.updated(memberHandle(member));
+    });
+    const members = await guild.members.fetch();
+    void membership.sync(members.map(memberHandle));
   }
 
   async #checkChannels(client: Client<true>): Promise<void> {

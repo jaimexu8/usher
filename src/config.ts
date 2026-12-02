@@ -1,4 +1,6 @@
-import { DEFAULT_PLAYER_LOG_CHANNEL, normalizeChannelName } from "./discord/player-log.ts";
+import { normalizeChannelName } from "./discord/channels.ts";
+import { DEFAULT_WELCOME_CHANNEL } from "./discord/members.ts";
+import { DEFAULT_PLAYER_LOG_CHANNEL } from "./discord/player-log.ts";
 
 export interface AlertHttpConfig {
   host: string;
@@ -14,6 +16,8 @@ export interface Config {
   adminLogChannelId: string | undefined;
   joinFeedChannelId: string | undefined;
   playerLogChannelName: string;
+  joinRoleId: string | undefined;
+  welcomeChannelName: string;
   managementUrl: string;
   managementSecret: string;
   rcon: { host: string; port: number; password: string } | undefined;
@@ -87,6 +91,12 @@ export function loadConfig(env: Env): Config {
   if (playerLogChannelName === "") {
     throw new ConfigError("PLAYER_LOG_CHANNEL_NAME must not be empty");
   }
+  const welcomeChannelName = normalizeChannelName(
+    optional(env, "WELCOME_CHANNEL_NAME") ?? DEFAULT_WELCOME_CHANNEL,
+  );
+  if (welcomeChannelName === "") {
+    throw new ConfigError("WELCOME_CHANNEL_NAME must not be empty");
+  }
   const rconPassword = optional(env, "MC_RCON_PASSWORD");
   const rconHost = optional(env, "MC_RCON_HOST") ?? "minecraft";
   const rconPort = Math.trunc(optionalNumber(env, "MC_RCON_PORT", 25575, 1, 65535));
@@ -108,6 +118,8 @@ export function loadConfig(env: Env): Config {
     adminLogChannelId: optionalId(env, "ADMIN_LOG_CHANNEL_ID"),
     joinFeedChannelId: optionalId(env, "JOIN_FEED_CHANNEL_ID"),
     playerLogChannelName,
+    joinRoleId: optionalId(env, "JOIN_ROLE_ID"),
+    welcomeChannelName,
     managementUrl,
     managementSecret,
     rcon:

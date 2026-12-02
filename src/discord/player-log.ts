@@ -1,12 +1,7 @@
-import {
-  ChannelType,
-  DiscordAPIError,
-  RESTJSONErrorCodes,
-  escapeMarkdown,
-  type Client,
-} from "discord.js";
+import { escapeMarkdown } from "discord.js";
 import type { Logger } from "../log.ts";
 import type { Player } from "../mc/server.ts";
+import { sendToChannel, type ChannelResolver } from "./channels.ts";
 
 export const DEFAULT_PLAYER_LOG_CHANNEL = "player-log";
 
@@ -27,24 +22,6 @@ export interface AnnouncementLedger {
   setAnnouncements(playerId: string, value: Announcements): void;
 }
 
-export interface ChannelCandidate {
-  readonly id: string;
-  readonly name: string;
-  readonly type: ChannelType;
-  isSendable(): boolean;
-}
-
-export interface SendableChannel {
-  readonly id: string;
-  readonly name?: string;
-  send(options: { content: string; allowedMentions: { parse: [] } }): Promise<unknown>;
-}
-
-export interface ChannelResolver {
-  resolve(): Promise<SendableChannel | undefined>;
-  invalidate(): void;
-}
-
 export interface PlayerLogDeps {
   channel: ChannelResolver;
   channelLabel: string;
@@ -52,10 +29,6 @@ export interface PlayerLogDeps {
   prepareFace?: (player: Player, event: PlayerLogEvent) => Promise<void>;
   ledger: AnnouncementLedger;
   log: Logger;
-}
-
-export function normalizeChannelName(name: string): string {
-  return name.trim().replace(/^#+/, "").toLowerCase();
 }
 
 export function gateAnnouncement(
@@ -96,88 +69,6 @@ function describe(event: PlayerLogEvent): string {
 export function formatPlayerLog(player: Player, event: PlayerLogEvent, face: string): string {
   const prefix = face === "" ? "" : `${face} `;
   return `${prefix}**${escapeMarkdown(player.name)}** ${describe(event)}`;
-}
-
-export function findTextChannelByName<T extends ChannelCandidate>(
-  channels: Iterable<T | null | undefined>,
-  name: string,
-): T | undefined {
-  const target = normalizeChannelName(name);
-  let fallback: T | undefined;
-  for (const channel of channels) {
-    if (channel === null || channel === undefined) continue;
-    if (!channel.isSendable()) continue;
-    if (channel.name.toLowerCase() !== target) continue;
-    if (channel.type === ChannelType.GuildText) return channel;
-    if (channel.type === ChannelType.GuildAnnouncement && fallback === undefined) {
-      fallback = channel;
-    }
-  }
-  return fallback;
-}
-
-function isUnknownChannelError(error: unknown): boolean {
-  if (error instanceof DiscordAPIError) {
-    return error.code === RESTJSONErrorCodes.UnknownChannel;
-  }
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === RESTJSONErrorCodes.UnknownChannel
-  );
-}
-
-export function createPlayerLogChannelResolver(
-  client: Client<true>,
-  guildId: string,
-  options: { channelId: string | undefined; channelName: string },
-): ChannelResolver {
-  const { channelId } = options;
-  const targetName = normalizeChannelName(options.channelName);
-  let cachedId = channelId;
-
-  return {
-    invalidate(): void {
-      if (channelId === undefined) cachedId = undefined;
-    },
-
-    async resolve(): Promise<SendableChannel | undefined> {
-      if (channelId !== undefined) {
-        const channel = await client.channels.fetch(channelId);
-        if (channel?.isSendable() !== true) {
-          throw new Error(`cannot send to channel ${channelId}`);
-        }
-        return channel;
-      }
-
-      if (cachedId !== undefined) {
-        try {
-          const channel = await client.channels.fetch(cachedId);
-          if (
-            channel !== null &&
-            (channel.type === ChannelType.GuildText ||
-              channel.type === ChannelType.GuildAnnouncement) &&
-            channel.guildId === guildId &&
-            channel.name.toLowerCase() === targetName &&
-            channel.isSendable()
-          ) {
-            return channel;
-          }
-        } catch (error: unknown) {
-          if (!isUnknownChannelError(error)) throw error;
-        }
-        cachedId = undefined;
-      }
-
-      const guild = await client.guilds.fetch(guildId);
-      const channels = await guild.channels.fetch();
-      const found = findTextChannelByName(channels.values(), targetName);
-      if (found?.isSendable() !== true) return undefined;
-      cachedId = found.id;
-      return found;
-    },
-  };
 }
 
 export class PlayerLog {
@@ -238,25 +129,14 @@ export class PlayerLog {
   }
 
   async #post(player: Player, event: PlayerLogEvent): Promise<void> {
-    const content = formatPlayerLog(player, event, this.#face(player));
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const channel = await this.#channel.resolve();
-      if (channel === undefined) {
-        this.#log.warn(
-          `cannot log ${player.name} (${event.type}): text channel ${this.#channelLabel} not found`,
-        );
-        return;
-      }
-      try {
-        await channel.send({ content, allowedMentions: { parse: [] } });
-        return;
-      } catch (error: unknown) {
-        if (attempt === 0 && isUnknownChannelError(error)) {
-          this.#channel.invalidate();
-          continue;
-        }
-        throw error;
-      }
+    const sent = await sendToChannel(this.#channel, {
+      content: formatPlayerLog(player, event, this.#face(player)),
+      allowedMentions: { parse: [] },
+    });
+    if (!sent) {
+      this.#log.warn(
+        `cannot log ${player.name} (${event.type}): text channel ${this.#channelLabel} not found`,
+      );
     }
   }
 }

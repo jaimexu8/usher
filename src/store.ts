@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { MemberLedger, SavedMember } from "./discord/members.ts";
 import type { AnnouncementLedger, Announcements } from "./discord/player-log.ts";
 import type { Player } from "./mc/server.ts";
 
@@ -47,6 +48,12 @@ CREATE TABLE IF NOT EXISTS announcements (
   died_at INTEGER,
   leave_pending INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS members (
+  user_id TEXT PRIMARY KEY,
+  role_ids TEXT NOT NULL,
+  nickname TEXT,
+  joined_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -75,7 +82,7 @@ function toStats(row: PlayerRow): PlayerStats {
   };
 }
 
-export class Store implements AnnouncementLedger {
+export class Store implements AnnouncementLedger, MemberLedger {
   readonly #db: DatabaseSync;
 
   constructor(path: string) {
@@ -263,6 +270,31 @@ export class Store implements AnnouncementLedger {
            leave_pending = excluded.leave_pending`,
       )
       .run(playerId, value.joinedAt ?? null, value.diedAt ?? null, value.leavePending ? 1 : 0);
+  }
+
+  getMember(userId: string): SavedMember | undefined {
+    const row = this.#db
+      .prepare("SELECT role_ids, nickname, joined_at FROM members WHERE user_id = ?")
+      .get(userId) as
+      { role_ids: string; nickname: string | null; joined_at: number | null } | undefined;
+    if (row === undefined) return undefined;
+    return {
+      roleIds: JSON.parse(row.role_ids) as string[],
+      nickname: row.nickname ?? undefined,
+      joinedAt: row.joined_at ?? undefined,
+    };
+  }
+
+  saveMember(userId: string, value: SavedMember): void {
+    this.#db
+      .prepare(
+        `INSERT INTO members (user_id, role_ids, nickname, joined_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (user_id) DO UPDATE SET
+           role_ids = excluded.role_ids,
+           nickname = excluded.nickname,
+           joined_at = excluded.joined_at`,
+      )
+      .run(userId, JSON.stringify(value.roleIds), value.nickname ?? null, value.joinedAt ?? null);
   }
 
   getValue(key: string): string | undefined {
