@@ -103,6 +103,7 @@ const env = {
 test("config loads with defaults and rejects bad values", () => {
   const config = loadConfig({ ...env, ADMIN_LOG_CHANNEL_ID: "" });
   assert.equal(config.adminLogChannelId, undefined);
+  assert.equal(config.alertHttp, undefined);
   assert.equal(config.playerLogChannelName, "player-log");
   assert.equal(config.serverName, "Minecraft");
   assert.equal(config.dataDir, "data");
@@ -110,9 +111,15 @@ test("config loads with defaults and rejects bad values", () => {
     loadConfig({ ...env, PLAYER_LOG_CHANNEL_NAME: " #Player-Log " }).playerLogChannelName,
     "player-log",
   );
+  assert.deepEqual(loadConfig({ ...env, ALERT_TOKEN: "a".repeat(16) }).alertHttp, {
+    host: "0.0.0.0",
+    port: 1790,
+    token: "a".repeat(16),
+  });
   assert.throws(() => loadConfig({ ...env, PLAYER_LOG_CHANNEL_NAME: "###" }), ConfigError);
   assert.throws(() => loadConfig({ ...env, DISCORD_TOKEN: undefined }), ConfigError);
   assert.throws(() => loadConfig({ ...env, STATUS_CHANNEL_ID: "#status" }), /Discord ID/);
   assert.throws(() => loadConfig({ ...env, MC_MANAGEMENT_SECRET: "short" }), /40 letters/);
   assert.throws(() => loadConfig({ ...env, MC_MANAGEMENT_URL: "http://x" }), /ws:\/\//);
+  assert.throws(() => loadConfig({ ...env, ALERT_TOKEN: "short" }), /ALERT_TOKEN/);
 });

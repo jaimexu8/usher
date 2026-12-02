@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { Server as HttpServer } from "node:http";
 import {
   ActivityType,
   ChannelType,
@@ -7,6 +8,7 @@ import {
   GatewayIntentBits,
   type PresenceStatusData,
 } from "discord.js";
+import { startAlertHttp } from "./alert-http.ts";
 import { Coalescer } from "./coalescer.ts";
 import type { Config } from "./config.ts";
 import { commandDefinitions, Commands } from "./discord/commands.ts";
@@ -15,6 +17,8 @@ import { Faces } from "./discord/faces.ts";
 import { createPlayerLogChannelResolver, PlayerLog } from "./discord/player-log.ts";
 import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
 import type { Logger } from "./log.ts";
+import { LagMonitor } from "./mc/lag-monitor.ts";
+import { sendRconCommand } from "./mc/rcon.ts";
 import { RpcClient } from "./mc/rpc.ts";
 import { MinecraftServer, STOPPING, type Player, type ServerSnapshot } from "./mc/server.ts";
 import { Store } from "./store.ts";
@@ -38,6 +42,8 @@ export class Bot {
   #status: StatusMessage | undefined;
   #playerLog: PlayerLog | undefined;
   #presence: Coalescer<Presence> | undefined;
+  #lagMonitor: LagMonitor | undefined;
+  #alertHttp: HttpServer | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #shuttingDown = false;
 
@@ -109,6 +115,23 @@ export class Bot {
       },
     });
 
+    if (this.#config.rcon !== undefined) {
+      const rcon = this.#config.rcon;
+      this.#lagMonitor = new LagMonitor({
+        execRcon: (command) => sendRconCommand(rcon, command),
+        getPlayers: () => this.#server.snapshot.players,
+        isOnline: () => this.#server.snapshot.online,
+        adminLog: (text) => {
+          this.#adminLog(text);
+        },
+        log: this.#log.child("lag"),
+        threshold: this.#config.tpsAlertThreshold,
+        pollIntervalMs: this.#config.tpsCheckIntervalMs,
+        cooldownMs: this.#config.tpsAlertCooldownMs,
+        sparkActivityPath: this.#config.sparkActivityPath,
+      });
+    }
+
     const commands = new Commands({
       server: this.#server,
       store: this.#store,
@@ -121,6 +144,15 @@ export class Bot {
       adminLog: (text) => {
         this.#adminLog(text);
       },
+      captureHealth:
+        this.#lagMonitor === undefined
+          ? undefined
+          : () => {
+              if (this.#lagMonitor === undefined) {
+                return Promise.reject(new Error("lag monitor unavailable"));
+              }
+              return this.#lagMonitor.captureHealthReport();
+            },
       log: this.#log.child("commands"),
     });
     client.on(Events.InteractionCreate, (interaction) => {
@@ -137,6 +169,17 @@ export class Bot {
 
     this.#wireServer();
     this.#rpc.start();
+    this.#lagMonitor?.start();
+    if (this.#config.alertHttp !== undefined) {
+      if (this.#config.adminLogChannelId === undefined) {
+        throw new Error("ALERT_TOKEN requires ADMIN_LOG_CHANNEL_ID");
+      }
+      this.#alertHttp = await startAlertHttp({
+        ...this.#config.alertHttp,
+        post: (content) => this.#postAdminLog(content),
+        log: this.#log.child("alert-http"),
+      });
+    }
     this.#touchTimer = setInterval(() => {
       this.#store.touch(this.#server.snapshot.players, Date.now());
     }, TOUCH_INTERVAL_MS);
@@ -146,6 +189,17 @@ export class Bot {
     if (this.#shuttingDown) return;
     this.#shuttingDown = true;
     clearInterval(this.#touchTimer);
+    this.#lagMonitor?.stop();
+    const alertHttp = this.#alertHttp;
+    this.#alertHttp = undefined;
+    if (alertHttp !== undefined) {
+      await new Promise<void>((resolve, reject) => {
+        alertHttp.close((error) => {
+          if (error !== undefined) reject(error);
+          else resolve();
+        });
+      });
+    }
     this.#store.touch(this.#server.snapshot.players, Date.now());
     this.#rpc.stop();
     this.#counter?.dispose();
@@ -238,18 +292,17 @@ export class Bot {
   }
 
   #adminLog(text: string): void {
-    const channelId = this.#config.adminLogChannelId;
-    this.#log.info(`admin log: ${text}`);
-    if (channelId !== undefined) this.#send(channelId, text);
+    void this.#postAdminLog(text).catch((error: unknown) => {
+      this.#log.error("failed to post admin log", error);
+    });
   }
 
-  #send(channelId: string, content: string): void {
-    void (async () => {
-      const channel = await this.#client.channels.fetch(channelId);
-      if (channel?.isSendable() !== true) throw new Error(`cannot send to channel ${channelId}`);
-      await channel.send({ content, allowedMentions: { parse: [] } });
-    })().catch((error: unknown) => {
-      this.#log.error(`failed to post to ${channelId}`, error);
-    });
+  async #postAdminLog(text: string): Promise<void> {
+    const channelId = this.#config.adminLogChannelId;
+    this.#log.info(`admin log: ${text}`);
+    if (channelId === undefined) throw new Error("ADMIN_LOG_CHANNEL_ID is not set");
+    const channel = await this.#client.channels.fetch(channelId);
+    if (channel?.isSendable() !== true) throw new Error(`cannot send to channel ${channelId}`);
+    await channel.send({ content: text, allowedMentions: { parse: [] } });
   }
 }

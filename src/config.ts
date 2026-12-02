@@ -1,5 +1,11 @@
 import { DEFAULT_PLAYER_LOG_CHANNEL, normalizeChannelName } from "./discord/player-log.ts";
 
+export interface AlertHttpConfig {
+  host: string;
+  port: number;
+  token: string;
+}
+
 export interface Config {
   discordToken: string;
   guildId: string;
@@ -10,6 +16,12 @@ export interface Config {
   playerLogChannelName: string;
   managementUrl: string;
   managementSecret: string;
+  rcon: { host: string; port: number; password: string } | undefined;
+  sparkActivityPath: string | undefined;
+  tpsAlertThreshold: number;
+  tpsCheckIntervalMs: number;
+  tpsAlertCooldownMs: number;
+  alertHttp: AlertHttpConfig | undefined;
   serverName: string;
   javaAddress: string;
   bedrockAddress: string | undefined;
@@ -47,6 +59,16 @@ function optionalId(env: Env, key: string): string | undefined {
   return value === undefined ? undefined : checkId(key, value);
 }
 
+function optionalNumber(env: Env, key: string, fallback: number, min: number, max: number): number {
+  const raw = optional(env, key);
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new ConfigError(`${key} must be a number between ${min} and ${max}, got "${raw}"`);
+  }
+  return value;
+}
+
 export function loadConfig(env: Env): Config {
   const managementUrl = required(env, "MC_MANAGEMENT_URL");
   if (!/^wss?:\/\//.test(managementUrl)) {
@@ -64,6 +86,19 @@ export function loadConfig(env: Env): Config {
   if (playerLogChannelName === "") {
     throw new ConfigError("PLAYER_LOG_CHANNEL_NAME must not be empty");
   }
+  const rconPassword = optional(env, "MC_RCON_PASSWORD");
+  const rconHost = optional(env, "MC_RCON_HOST") ?? "minecraft";
+  const rconPort = Math.trunc(optionalNumber(env, "MC_RCON_PORT", 25575, 1, 65535));
+  const tpsAlertThreshold = optionalNumber(env, "TPS_ALERT_THRESHOLD", 15, 0.1, 20);
+  const tpsCheckIntervalMs = optionalNumber(env, "TPS_CHECK_INTERVAL_SECONDS", 30, 5, 3600) * 1_000;
+  const tpsAlertCooldownMs =
+    optionalNumber(env, "TPS_ALERT_COOLDOWN_SECONDS", 900, 30, 86400) * 1_000;
+  const alertToken = optional(env, "ALERT_TOKEN");
+  const alertHttpHost = optional(env, "ALERT_HTTP_HOST") ?? "0.0.0.0";
+  const alertHttpPort = Math.trunc(optionalNumber(env, "ALERT_HTTP_PORT", 1790, 1, 65535));
+  if (alertToken !== undefined && alertToken.length < 16) {
+    throw new ConfigError("ALERT_TOKEN must be at least 16 characters");
+  }
   return {
     discordToken: required(env, "DISCORD_TOKEN"),
     guildId: requiredId(env, "DISCORD_GUILD_ID"),
@@ -74,6 +109,18 @@ export function loadConfig(env: Env): Config {
     playerLogChannelName,
     managementUrl,
     managementSecret,
+    rcon:
+      rconPassword === undefined
+        ? undefined
+        : { host: rconHost, port: rconPort, password: rconPassword },
+    sparkActivityPath: optional(env, "SPARK_ACTIVITY_PATH"),
+    tpsAlertThreshold,
+    tpsCheckIntervalMs,
+    tpsAlertCooldownMs,
+    alertHttp:
+      alertToken === undefined
+        ? undefined
+        : { host: alertHttpHost, port: alertHttpPort, token: alertToken },
     serverName: optional(env, "SERVER_NAME") ?? "Minecraft",
     javaAddress: required(env, "JAVA_ADDRESS"),
     bedrockAddress: optional(env, "BEDROCK_ADDRESS"),

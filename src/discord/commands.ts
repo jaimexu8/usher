@@ -12,6 +12,7 @@ import {
 } from "discord.js";
 import { formatDuration } from "../format.ts";
 import type { Logger } from "../log.ts";
+import { formatLagAlert, type LagReport } from "../mc/lag-monitor.ts";
 import type { MinecraftServer } from "../mc/server.ts";
 import { NotConnectedError } from "../mc/rpc.ts";
 import type { Store } from "../store.ts";
@@ -79,6 +80,11 @@ export function commandDefinitions(): RESTPostAPIChatInputApplicationCommandsJSO
           .addStringOption((o) =>
             o.setName("message").setDescription("Message text").setRequired(true).setMaxLength(256),
           ),
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName("health")
+          .setDescription("Check TPS, entities, and generate Spark health + profiler reports"),
       ),
   ].map((builder) => builder.toJSON());
 }
@@ -89,6 +95,7 @@ export interface CommandDeps {
   faces: Faces;
   status: Omit<StatusContext, "face" | "sessionStart">;
   adminLog: (text: string) => void;
+  captureHealth?: (() => Promise<LagReport>) | undefined;
   log: Logger;
 }
 
@@ -225,6 +232,19 @@ export class Commands {
       await server.say(`[Discord] ${text}`);
       adminLog(`${actor} broadcast in game: ${escapeMarkdown(text)}`);
       await this.#reply(interaction, "Sent.");
+      return;
+    }
+
+    if (sub === "health") {
+      if (this.#deps.captureHealth === undefined) {
+        await this.#reply(interaction, "RCON health reporting is not configured.");
+        return;
+      }
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const report = await this.#deps.captureHealth();
+      const text = formatLagAlert(report);
+      adminLog(`${actor} requested health report:\n${text}`);
+      await this.#reply(interaction, text);
       return;
     }
 

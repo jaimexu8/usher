@@ -9,7 +9,7 @@ Discord bot for monitoring and managing a Minecraft server over the Minecraft Se
 - **Player join/leave log** — posts player joins and leaves to `#player-log` (or a configured channel ID) with each player's skin face icon and username.
 - **Skin face emojis** — fetches skins from Mojang (Java Edition) and GeyserMC (Bedrock/Floodgate), renders the 8x8 face + hat layer, and uploads them as Discord application emojis.
 - **Playtime & history** — tracks first seen, last seen, active sessions, and total playtime in SQLite (`data/usher.db`).
-- **Admin log** — optionally reports server start, stop, connection outages, and `/mc` admin actions to a private channel.
+- **Admin log** — optionally reports server start, stop, connection outages, low-TPS alerts (with Spark health + profiler URLs and per-world entity counts), `/mc` admin actions, and host backup alerts (via a localhost HTTP API) to a private channel.
 
 ## Slash Commands
 
@@ -22,6 +22,7 @@ Discord bot for monitoring and managing a Minecraft server over the Minecraft Se
 | `/mc ban <player> [reason]`  | Ban a player (and kick if online)                                    | Manage Server |
 | `/mc pardon <player>`        | Unban a player                                                       | Manage Server |
 | `/mc say <message>`          | Broadcast a message in game                                          | Manage Server |
+| `/mc health`                 | Check TPS, top entities, and generate Spark health + profiler links  | Manage Server |
 
 ## Setup
 
@@ -43,22 +44,45 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-| Variable                  | Required | Default      | Description                                                                            |
-| ------------------------- | -------- | ------------ | -------------------------------------------------------------------------------------- |
-| `DISCORD_TOKEN`           | Yes      | —            | Discord bot token                                                                      |
-| `DISCORD_GUILD_ID`        | Yes      | —            | Target Discord server (guild) ID                                                       |
-| `COUNTER_CHANNEL_ID`      | Yes      | —            | Voice channel ID renamed with the player count                                         |
-| `STATUS_CHANNEL_ID`       | Yes      | —            | Text channel ID for the live status embed                                              |
-| `MC_MANAGEMENT_URL`       | Yes      | —            | WebSocket URL (`ws://` or `wss://`) of the Minecraft management server                 |
-| `MC_MANAGEMENT_SECRET`    | Yes      | —            | 40-character alphanumeric bearer secret for the management server                      |
-| `JAVA_ADDRESS`            | Yes      | —            | Java Edition server address shown in status and `/join`                                |
-| `BEDROCK_ADDRESS`         | No       | —            | Optional Bedrock Edition `host:port` address                                           |
-| `SERVER_NAME`             | No       | `Minecraft`  | Display name shown in embeds and `/join`                                               |
-| `ADMIN_LOG_CHANNEL_ID`    | No       | —            | Optional text channel ID for server lifecycle and `/mc` audit logs                     |
-| `JOIN_FEED_CHANNEL_ID`    | No       | —            | Optional explicit text channel ID for player join/leave logs                           |
-| `PLAYER_LOG_CHANNEL_NAME` | No       | `player-log` | Text channel name used for player join/leave logs when `JOIN_FEED_CHANNEL_ID` is unset |
-| `DATA_DIR`                | No       | `data`       | Directory where `usher.db` is stored (`/data` in Docker)                               |
-| `HOST_UID` / `HOST_GID`   | No       | `1000`       | UID/GID used by Docker Compose so `./data` stays owned by the host user                |
+| Variable                        | Required | Default               | Description                                                                            |
+| ------------------------------- | -------- | --------------------- | -------------------------------------------------------------------------------------- |
+| `DISCORD_TOKEN`                 | Yes      | —                     | Discord bot token                                                                      |
+| `DISCORD_GUILD_ID`              | Yes      | —                     | Target Discord server (guild) ID                                                       |
+| `COUNTER_CHANNEL_ID`            | Yes      | —                     | Voice channel ID renamed with the player count                                         |
+| `STATUS_CHANNEL_ID`             | Yes      | —                     | Text channel ID for the live status embed                                              |
+| `MC_MANAGEMENT_URL`             | Yes      | —                     | WebSocket URL (`ws://` or `wss://`) of the Minecraft management server                 |
+| `MC_MANAGEMENT_SECRET`          | Yes      | —                     | 40-character alphanumeric bearer secret for the management server                      |
+| `MC_RCON_PASSWORD`              | No       | —                     | Optional RCON password to enable low-TPS alerts and `/mc health`                       |
+| `MC_RCON_HOST` / `MC_RCON_PORT` | No       | `minecraft` / `25575` | RCON host and port on the Docker network                                               |
+| `TPS_ALERT_THRESHOLD`           | No       | `15`                  | 1-minute TPS threshold (2 consecutive low checks) that triggers a `#admin-log` alert   |
+| `TPS_CHECK_INTERVAL_SECONDS`    | No       | `30`                  | Seconds between TPS checks                                                             |
+| `TPS_ALERT_COOLDOWN_SECONDS`    | No       | `900`                 | Cooldown in seconds between repeated low-TPS alerts                                    |
+| `SPARK_ACTIVITY_PATH`           | No       | —                     | Path to Paper Spark's `activity.json` (`/spark/activity.json` in Docker)               |
+| `JAVA_ADDRESS`                  | Yes      | —                     | Java Edition server address shown in status and `/join`                                |
+| `BEDROCK_ADDRESS`               | No       | —                     | Optional Bedrock Edition `host:port` address                                           |
+| `SERVER_NAME`                   | No       | `Minecraft`           | Display name shown in embeds and `/join`                                               |
+| `ADMIN_LOG_CHANNEL_ID`          | No       | —                     | Optional text channel ID for server lifecycle, `/mc` audit logs, and backup alerts     |
+| `ALERT_TOKEN`                   | No       | —                     | If set (≥16 chars), enables `POST /alert` on `ALERT_HTTP_HOST`:`ALERT_HTTP_PORT`       |
+| `ALERT_HTTP_HOST` / `PORT`      | No       | `0.0.0.0` / `1790`    | Bind address for the host-local alert API (compose publishes `127.0.0.1:1790`)         |
+| `JOIN_FEED_CHANNEL_ID`          | No       | —                     | Optional explicit text channel ID for player join/leave logs                           |
+| `PLAYER_LOG_CHANNEL_NAME`       | No       | `player-log`          | Text channel name used for player join/leave logs when `JOIN_FEED_CHANNEL_ID` is unset |
+| `DATA_DIR`                      | No       | `data`                | Directory where `usher.db` is stored (`/data` in Docker)                               |
+| `HOST_UID` / `HOST_GID`         | No       | `1000`                | UID/GID used by Docker Compose so `./data` stays owned by the host user                |
+
+### Host backup alerts
+
+When `ALERT_TOKEN` and `ADMIN_LOG_CHANNEL_ID` are set, usher listens on
+`http://127.0.0.1:1790` (published host-only by Compose) for:
+
+```bash
+curl -fsS http://127.0.0.1:1790/alert \
+  -H "Authorization: Bearer $ALERT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"**trapaholics backup:** test\nhello"}'
+```
+
+The bot posts `content` to the admin log channel. trapaholics backup scripts use
+`USHER_ALERT_URL` + `USHER_ALERT_TOKEN` (same token value) instead of a Discord webhook.
 
 ### Running with Docker Compose
 
@@ -94,6 +118,7 @@ src/
   index.ts              Entrypoint and signal handling
   config.ts             Environment variable parsing and validation
   bot.ts                Bot orchestration and Minecraft -> Discord event wiring
+  alert-http.ts         Localhost HTTP API for host processes to post admin-log alerts
   store.ts              SQLite persistence (players, sessions, skins, emojis, kv)
   coalescer.ts          Rate-limit and error-backoff coalescer
   format.ts             Duration formatting
@@ -107,6 +132,8 @@ src/
   mc/
     rpc.ts              JSON-RPC 2.0 WebSocket client with reconnect/backoff
     server.ts           Minecraft server state sync and event emitter
+    rcon.ts             Optional RCON client for lag checks and /mc health
+    lag-monitor.ts      Low-TPS polling, Spark URL capture, and admin-log alerts
   skins/
     textures.ts         Mojang and GeyserMC skin lookups
     face.ts             PNG face + hat renderer

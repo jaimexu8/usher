@@ -12,8 +12,13 @@ services:
     env_file: .env
     environment:
       DATA_DIR: /data
+      SPARK_ACTIVITY_PATH: /spark/activity.json
     volumes:
       - ./data:/data
+      - ${SPARK_DATA_DIR:-/home/jt/trapaholics/minecraft/plugins/spark}:/spark:ro
+    ports:
+      # Host-only alert API for trapaholics backup scripts (Bearer ALERT_TOKEN).
+      - "127.0.0.1:1790:1790"
     networks: [mc]
 
 networks:
