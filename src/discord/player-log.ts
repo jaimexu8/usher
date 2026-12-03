@@ -7,6 +7,8 @@ export const DEFAULT_PLAYER_LOG_CHANNEL = "player-log";
 
 export const JOIN_ANNOUNCE_COOLDOWN_MS = 6 * 60 * 60 * 1_000;
 export const DEATH_ANNOUNCE_COOLDOWN_MS = 10 * 60 * 1_000;
+export const DEATH_STREAK_LIMIT = 2;
+const RECENT_DEATHS_KEY = "recent_death_player_ids";
 
 export type PlayerLogEvent =
   { type: "joined" } | { type: "left" } | { type: "died"; cause: string };
@@ -20,6 +22,8 @@ export interface Announcements {
 export interface AnnouncementLedger {
   getAnnouncements(playerId: string): Announcements;
   setAnnouncements(playerId: string, value: Announcements): void;
+  getValue(key: string): string | undefined;
+  setValue(key: string, value: string): void;
 }
 
 export interface PlayerLogDeps {
@@ -53,6 +57,10 @@ export function gateAnnouncement(
       return { post, next: { ...previous, diedAt: post ? at : previous.diedAt } };
     }
   }
+}
+
+export function extendsDeathStreak(recent: readonly string[], playerId: string): boolean {
+  return recent.length >= DEATH_STREAK_LIMIT && recent.every((id) => id === playerId);
 }
 
 function describe(event: PlayerLogEvent): string {
@@ -104,9 +112,15 @@ export class PlayerLog {
 
   record(player: Player, event: PlayerLogEvent, at: number): void {
     if (this.#disposed) return;
+    const recentDeaths = event.type === "died" ? this.#recentDeaths() : [];
+    if (event.type === "died" && extendsDeathStreak(recentDeaths, player.id)) return;
     const { post, next } = gateAnnouncement(this.#ledger.getAnnouncements(player.id), event, at);
     this.#ledger.setAnnouncements(player.id, next);
     if (!post) return;
+    if (event.type === "died") {
+      const updated = [...recentDeaths, player.id].slice(-DEATH_STREAK_LIMIT);
+      this.#ledger.setValue(RECENT_DEATHS_KEY, JSON.stringify(updated));
+    }
     const prepared = this.#prepareFace?.(player, event).catch((error: unknown) => {
       this.#log.warn(`failed to prepare face for ${player.name}: ${String(error)}`);
     });
@@ -126,6 +140,11 @@ export class PlayerLog {
 
   dispose(): void {
     this.#disposed = true;
+  }
+
+  #recentDeaths(): string[] {
+    const stored = this.#ledger.getValue(RECENT_DEATHS_KEY);
+    return stored === undefined ? [] : (JSON.parse(stored) as string[]);
   }
 
   async #post(player: Player, event: PlayerLogEvent): Promise<void> {

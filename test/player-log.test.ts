@@ -338,3 +338,50 @@ test("throttle state persists in the store and is tracked per player", async () 
     leavePending: false,
   });
 });
+
+test("skips a death when the last two posted deaths were the same player", async () => {
+  const store = new Store(":memory:");
+  const sent: string[] = [];
+  const make = () =>
+    new PlayerLog({
+      channel: {
+        invalidate: () => undefined,
+        resolve: () =>
+          Promise.resolve({
+            id: "1",
+            send: (options) => {
+              sent.push(options.content);
+              return Promise.resolve();
+            },
+          }),
+      },
+      channelLabel: "#player-log",
+      face: () => "",
+      ledger: store,
+      log: silentLogger,
+    });
+  const died = { type: "died", cause: "drowned" } as const;
+
+  const first = make();
+  first.record(alex, died, 0);
+  first.record(alex, died, 20 * MINUTE);
+  first.record(alex, died, 40 * MINUTE);
+  await first.idle();
+
+  const restarted = make();
+  restarted.record(alex, died, 60 * MINUTE);
+  restarted.record(bedrock, died, 61 * MINUTE);
+  restarted.record(alex, died, 62 * MINUTE);
+  restarted.record(bedrock, died, 80 * MINUTE);
+  restarted.record(bedrock, died, 100 * MINUTE);
+  await restarted.idle();
+
+  assert.deepEqual(sent, [
+    "**Alex** drowned",
+    "**Alex** drowned",
+    "**.Bedrock\\_Guy** drowned",
+    "**Alex** drowned",
+    "**.Bedrock\\_Guy** drowned",
+    "**.Bedrock\\_Guy** drowned",
+  ]);
+});
