@@ -88,7 +88,6 @@ export class Bot {
     this.#counter = new CounterChannel(
       readyClient,
       this.#config.counterChannelId,
-      this.#config.javaAddress,
       this.#log.child("counter"),
     );
     this.#status = new StatusMessage(

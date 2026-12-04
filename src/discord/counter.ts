@@ -17,10 +17,8 @@ export function isChannelRename(data: { method: string; route: string }): boolea
 
 export class CounterChannel {
   readonly #coalescer: Coalescer<string>;
-  readonly #label: string;
 
-  constructor(client: Client<true>, channelId: string, label: string, log: Logger) {
-    this.#label = label;
+  constructor(client: Client<true>, channelId: string, log: Logger) {
     this.#coalescer = new Coalescer<string>({
       limit: RENAME_LIMIT,
       onError: (error) => {
@@ -50,7 +48,7 @@ export class CounterChannel {
   }
 
   update(snapshot: ServerSnapshot): void {
-    this.#coalescer.set(counterName(snapshot, this.#label));
+    this.#coalescer.set(counterName(snapshot, "Online"));
   }
 
   dispose(): void {
