@@ -88,6 +88,7 @@ export class Bot {
     this.#counter = new CounterChannel(
       readyClient,
       this.#config.counterChannelId,
+      this.#config.javaAddress,
       this.#log.child("counter"),
     );
     this.#status = new StatusMessage(
@@ -345,7 +346,7 @@ export class Bot {
     this.#status?.update(renderStatus(snapshot, this.#statusContext()));
     this.#presence?.set({
       status: snapshot.online ? "online" : "idle",
-      text: counterName(snapshot),
+      text: counterName(snapshot, this.#config.javaAddress),
     });
   }
 

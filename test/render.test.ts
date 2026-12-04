@@ -32,9 +32,10 @@ const online: ServerSnapshot = {
 };
 
 test("counter channel names", () => {
-  assert.equal(counterName(online), "Online: 2 / 20");
-  assert.equal(counterName({ ...online, maxPlayers: undefined }), "Online: 2");
-  assert.equal(counterName({ ...online, online: false }), "Server offline");
+  const label = "mc.example.net";
+  assert.equal(counterName(online, label), "mc.example.net: 2 / 20");
+  assert.equal(counterName({ ...online, maxPlayers: undefined }, label), "mc.example.net: 2");
+  assert.equal(counterName({ ...online, online: false }, label), "Server offline");
 });
 
 test("only channel renames are rejected on rate limit", () => {
