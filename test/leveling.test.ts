@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { replayBackfillMessages } from "../src/leveling/backfill.ts";
+import {
+  LEVELING_CONFIG,
+  formatWeekRange,
+  hasLinkOrMedia,
+  levelProgress,
+  previousWeekKey,
+  totalXpForLevel,
+  voiceXpPerMinute,
+  weekKeyForTimestamp,
+  xpForNextLevel,
+} from "../src/leveling/config.ts";
+import {
+  LevelingEngine,
+  type LevelUpAnnouncement,
+  type MilestoneAnnouncement,
+} from "../src/leveling/engine.ts";
+import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
+import { LevelingStore } from "../src/leveling/store.ts";
+import type { Logger } from "../src/log.ts";
+
+const silentLog: Logger = {
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+  child: () => silentLog,
+};
+
+function makeStore(): LevelingStore {
+  const db = new DatabaseSync(":memory:");
+  return new LevelingStore(db);
+}
+
+describe("leveling math & schedule", () => {
+  it("computes increasing XP per level and consistent progress", () => {
+    assert.equal(xpForNextLevel(0), 100);
+    assert.equal(xpForNextLevel(1), 121);
+    assert.equal(xpForNextLevel(2), 142);
+    assert.equal(totalXpForLevel(0), 0);
+    assert.equal(totalXpForLevel(1), 100);
+    assert.equal(totalXpForLevel(2), 221);
+
+    const p0 = levelProgress(0);
+    assert.equal(p0.level, 0);
+    assert.equal(p0.currentLevelXp, 0);
+    assert.equal(p0.nextLevelXp, 100);
+
+    const p1 = levelProgress(100);
+    assert.equal(p1.level, 1);
+    assert.equal(p1.currentLevelXp, 0);
+    assert.equal(p1.nextLevelXp, 121);
+
+    const pMid = levelProgress(175);
+    assert.equal(pMid.level, 1);
+    assert.equal(pMid.currentLevelXp, 75);
+    assert.equal(pMid.remainingXp, 46);
+  });
+
+  it("detects links and media attachments", () => {
+    assert.equal(hasLinkOrMedia("hello world", 0), false);
+    assert.equal(hasLinkOrMedia("hello world", 1), true);
+    assert.equal(hasLinkOrMedia("check https://example.com/pic.png", 0), true);
+    assert.equal(hasLinkOrMedia("http://foo.bar", 0), true);
+  });
+
+  it("scales voice XP by eligible headcount without cap", () => {
+    assert.equal(voiceXpPerMinute(0), 0);
+    assert.equal(voiceXpPerMinute(1), 0);
+    assert.equal(voiceXpPerMinute(2), 1);
+    assert.equal(voiceXpPerMinute(3), 2);
+    assert.equal(voiceXpPerMinute(10), 9);
+  });
+
+  it("splits weeks on Sunday 12:00 PM America/New_York", () => {
+    // 2026-12-13 is a Sunday in EST (UTC-5): 11:59 AM EST = 16:59 UTC, 12:00 PM EST = 17:00 UTC
+    const beforeNoon = Date.parse("2026-12-13T16:59:00Z");
+    const atNoon = Date.parse("2026-12-13T17:00:00Z");
+    const wednesday = Date.parse("2026-12-16T20:00:00Z");
+
+    assert.equal(weekKeyForTimestamp(beforeNoon), "2026-12-06");
+    assert.equal(weekKeyForTimestamp(atNoon), "2026-12-13");
+    assert.equal(weekKeyForTimestamp(wednesday), "2026-12-13");
+    assert.equal(previousWeekKey("2026-12-13"), "2026-12-06");
+    assert.equal(formatWeekRange("2026-12-06"), "Dec 6 - Dec 13");
+  });
+});
+
+describe("LevelingEngine", () => {
+  it("enforces separate 30s text and 60s media cooldowns with fallback", () => {
+    const store = makeStore();
+    const levelUps: LevelUpAnnouncement[] = [];
+    const milestones: MilestoneAnnouncement[] = [];
+    const engine = new LevelingEngine({
+      store,
+      announceLevelUp: (a) => {
+        levelUps.push(a);
+        return Promise.resolve();
+      },
+      announceMilestone: (a) => {
+        milestones.push(a);
+        return Promise.resolve();
+      },
+      log: silentLog,
+    });
+
+    const t0 = Date.parse("2026-12-14T18:00:00Z");
+    // Text message -> +15 XP
+    assert.equal(
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "c1",
+        content: "hi",
+        attachmentCount: 0,
+        timestampMs: t0,
+      })?.totalXp,
+      15,
+    );
+    // Text 10s later -> blocked by 30s cooldown
+    assert.equal(
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "c1",
+        content: "again",
+        attachmentCount: 0,
+        timestampMs: t0 + 10_000,
+      }),
+      undefined,
+    );
+    // Media 15s later -> media cooldown is independent, awards +30 XP (total 45)
+    assert.equal(
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "c1",
+        content: "https://example.com",
+        attachmentCount: 0,
+        timestampMs: t0 + 15_000,
+      })?.totalXp,
+      45,
+    );
+    // Another media 20s after first media (35s after text) -> media on 60s cooldown, falls back to text +15 XP (total 60)
+    assert.equal(
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "c1",
+        content: "",
+        attachmentCount: 1,
+        timestampMs: t0 + 35_000,
+      })?.totalXp,
+      60,
+    );
+    // Media at t0 + 75s (60s after first media) -> awards +30 XP (total 90)
+    assert.equal(
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "c1",
+        content: "",
+        attachmentCount: 1,
+        timestampMs: t0 + 75_000,
+      })?.totalXp,
+      90,
+    );
+    assert.equal(levelUps.length, 0);
+    assert.equal(milestones.length, 0);
+  });
+
+  it("posts only milestone announcement when crossing a milestone, and level-up otherwise", () => {
+    const store = makeStore();
+    store.setTitle(LEVELING_CONFIG.guildId, 2, "Regular");
+
+    const levelUps: LevelUpAnnouncement[] = [];
+    const milestones: MilestoneAnnouncement[] = [];
+    const engine = new LevelingEngine({
+      store,
+      announceLevelUp: (a) => {
+        levelUps.push(a);
+        return Promise.resolve();
+      },
+      announceMilestone: (a) => {
+        milestones.push(a);
+        return Promise.resolve();
+      },
+      log: silentLog,
+    });
+
+    const t0 = Date.parse("2026-12-14T18:00:00Z");
+    // Level 1 at 100 XP (no milestone at 1)
+    for (let i = 0; i < 4; i++) {
+      engine.handleMessage({
+        userId: "u1",
+        isBot: false,
+        channelId: "text-ch",
+        content: "https://example.com",
+        attachmentCount: 0,
+        timestampMs: t0 + i * 65_000,
+      });
+    }
+    assert.equal(levelUps.length, 1);
+    assert.equal(levelUps[0]?.level, 1);
+    assert.equal(milestones.length, 0);
+
+    // Push past level 2 (255 XP total) via voice -> milestone with undefined sourceChannelId
+    for (let i = 0; i < 14; i++) {
+      engine.tickVoice(
+        [
+          {
+            channelId: "vc-1",
+            eligibleUserIds: ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11"],
+          },
+        ],
+        t0 + 500_000 + i * 60_000,
+      );
+    }
+    assert.equal(levelUps.filter((a) => a.userId === "u1").length, 1);
+    assert.equal(milestones.length, 1);
+    const firstMilestone = milestones[0];
+    assert.ok(firstMilestone !== undefined);
+    assert.equal(firstMilestone.milestone.title, "Regular");
+    assert.equal(firstMilestone.sourceChannelId, undefined);
+  });
+
+  it("credits message author once per (message, reactor, emoji) and ignores self-reactions", () => {
+    const store = makeStore();
+    const engine = new LevelingEngine({
+      store,
+      announceLevelUp: () => Promise.resolve(),
+      announceMilestone: () => Promise.resolve(),
+      log: silentLog,
+    });
+    const now = Date.parse("2026-12-14T18:00:00Z");
+
+    // Self reaction ignored
+    assert.equal(
+      engine.handleReactionAdd({
+        messageId: "m1",
+        authorId: "u1",
+        authorIsBot: false,
+        reactorId: "u1",
+        reactorIsBot: false,
+        emojiKey: "🔥",
+        channelId: "c1",
+        timestampMs: now,
+      }),
+      undefined,
+    );
+
+    // Valid reaction credits author +5
+    assert.equal(
+      engine.handleReactionAdd({
+        messageId: "m1",
+        authorId: "u1",
+        authorIsBot: false,
+        reactorId: "u2",
+        reactorIsBot: false,
+        emojiKey: "🔥",
+        channelId: "c1",
+        timestampMs: now,
+      })?.totalXp,
+      5,
+    );
+
+    // Duplicate toggle ignored
+    assert.equal(
+      engine.handleReactionAdd({
+        messageId: "m1",
+        authorId: "u1",
+        authorIsBot: false,
+        reactorId: "u2",
+        reactorIsBot: false,
+        emojiKey: "🔥",
+        channelId: "c1",
+        timestampMs: now + 1000,
+      }),
+      undefined,
+    );
+  });
+});
+
+describe("backfill replay", () => {
+  it("replays messages chronologically with cooldowns and reactions", () => {
+    const t0 = Date.parse("2024-01-01T00:00:00Z");
+    const totals = replayBackfillMessages([
+      {
+        messageId: "2",
+        channelId: "c1",
+        userId: "u1",
+        createdAt: t0 + 10_000,
+        isMedia: false,
+        reactionCount: 2,
+      },
+      {
+        messageId: "1",
+        channelId: "c1",
+        userId: "u1",
+        createdAt: t0,
+        isMedia: true,
+        reactionCount: 1,
+      },
+    ]);
+
+    assert.equal(totals.length, 1);
+    const first = totals[0];
+    assert.ok(first !== undefined);
+    assert.equal(first.xp, 60);
+    assert.equal(first.mediaXp, 30);
+    assert.equal(first.textXp, 15);
+    assert.equal(first.reactionXp, 15);
+  });
+});
+
+describe("PNG renderers", () => {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  it("renders a valid PNG rank card", async () => {
+    const png = await renderRankCard({
+      displayName: "Jaime",
+      username: "jaime",
+      avatarDataUri: undefined,
+      rank: 2,
+      totalUsers: 24,
+      level: 14,
+      title: "Veteran",
+      totalXp: 12450,
+      currentLevelXp: 450,
+      nextLevelXp: 1780,
+      progress: 450 / 1780,
+      weeklyXp: 620,
+      textXp: 6000,
+      mediaXp: 4000,
+      voiceXp: 1450,
+      reactionXp: 1000,
+      messageCount: 380,
+      voiceMinutes: 195,
+    });
+    assert.ok(png.length > 1000);
+    assert.deepEqual(png.subarray(0, 8), PNG_SIG);
+  });
+
+  it("renders a valid PNG weekly top 5 graphic", async () => {
+    const png = await renderWeeklyGraphic({
+      guildName: "Test Server",
+      weekRange: "Dec 6 - Dec 13",
+      entries: [
+        {
+          rank: 1,
+          displayName: "Alice",
+          avatarDataUri: undefined,
+          level: 22,
+          title: "Legend",
+          weeklyXp: 1520,
+          textXp: 800,
+          mediaXp: 420,
+          voiceXp: 200,
+          reactionXp: 100,
+        },
+        {
+          rank: 2,
+          displayName: "Bob",
+          avatarDataUri: undefined,
+          level: 15,
+          title: undefined,
+          weeklyXp: 980,
+          textXp: 500,
+          mediaXp: 300,
+          voiceXp: 100,
+          reactionXp: 80,
+        },
+      ],
+    });
+    assert.ok(png.length > 1000);
+    assert.deepEqual(png.subarray(0, 8), PNG_SIG);
+  });
+});

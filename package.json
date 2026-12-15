@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts",
+    "leveling:backfill": "node --env-file-if-exists=.env src/leveling/backfill.ts",
     "typecheck": "tsc",
     "lint": "eslint .",
     "format": "prettier --write .",
@@ -16,8 +17,11 @@
     "check": "npm run typecheck && npm run lint && npm run format:check && npm test"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.2",
+    "@resvg/resvg-js": "^2.6.2",
     "discord.js": "14.28.1",
     "pngjs": "7.0.0",
+    "satori": "^0.65.0",
     "ws": "8.23.1"
   },
   "devDependencies": {

@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { MemberLedger, SavedMember } from "./discord/members.ts";
 import type { AnnouncementLedger, Announcements } from "./discord/player-log.ts";
+import { LevelingStore } from "./leveling/store.ts";
 import type { Player } from "./mc/server.ts";
 
 export interface PlayerStats {
@@ -92,6 +93,7 @@ function toStats(row: PlayerRow): PlayerStats {
 
 export class Store implements AnnouncementLedger, MemberLedger {
   readonly #db: DatabaseSync;
+  #leveling: LevelingStore | undefined;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -102,6 +104,11 @@ export class Store implements AnnouncementLedger, MemberLedger {
 
   close(): void {
     this.#db.close();
+  }
+
+  leveling(): LevelingStore {
+    this.#leveling ??= new LevelingStore(this.#db);
+    return this.#leveling;
   }
 
   #transaction(run: () => void): void {

@@ -6,6 +6,7 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  Partials,
   type Guild,
   type GuildMember,
   type PresenceStatusData,
@@ -20,6 +21,8 @@ import { createTextChannelResolver } from "./discord/channels.ts";
 import { memberHandle, Membership, roleAssigner } from "./discord/members.ts";
 import { PlayerLog } from "./discord/player-log.ts";
 import { renderStatus, StatusMessage, type StatusContext } from "./discord/status.ts";
+import { LEVELING_CONFIG } from "./leveling/config.ts";
+import { LevelingService } from "./leveling/service.ts";
 import type { Logger } from "./log.ts";
 import { LogTailer, parseDeathLine } from "./mc/death-log.ts";
 import { LagMonitor } from "./mc/lag-monitor.ts";
@@ -61,6 +64,7 @@ export class Bot {
   #status: StatusMessage | undefined;
   #playerLog: PlayerLog | undefined;
   readonly #memberships = new Map<string, Membership>();
+  #leveling: LevelingService | undefined;
   #presence: Coalescer<Presence> | undefined;
   #lagMonitor: LagMonitor | undefined;
   #deathLog: LogTailer | undefined;
@@ -73,7 +77,15 @@ export class Bot {
     this.#log = log;
     this.#store = new Store(join(config.dataDir, "usher.db"));
     this.#client = new Client({
-      intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
+      intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildMessageReactions,
+        GatewayIntentBits.GuildVoiceStates,
+      ],
+      partials: [Partials.Message, Partials.Channel, Partials.Reaction],
       allowedMentions: { parse: [] },
       rest: { rejectOnRateLimit: (data) => isChannelRename(data) },
     });
@@ -124,6 +136,7 @@ export class Bot {
     await this.#playerLog.verify();
     await this.#startMembership(readyClient, guild);
     await this.#startExtraMemberships(readyClient);
+    await this.#startLeveling(readyClient);
     this.#presence = new Coalescer<Presence>({
       limit: { count: 4, windowMs: 20_000 },
       equals: (a, b) => a.status === b.status && a.text === b.text,
@@ -223,6 +236,8 @@ export class Bot {
     if (this.#shuttingDown) return;
     this.#shuttingDown = true;
     clearInterval(this.#touchTimer);
+    this.#touchTimer = undefined;
+    this.#leveling?.stop();
     this.#lagMonitor?.stop();
     this.#deathLog?.stop();
     const alertHttp = this.#alertHttp;
@@ -324,6 +339,28 @@ export class Bot {
     });
     const members = await guild.members.fetch();
     void membership.sync(members.map(memberHandle));
+  }
+
+  async #startLeveling(client: Client<true>): Promise<void> {
+    if (LEVELING_CONFIG.guildId === this.#config.guildId) return;
+    let guild = client.guilds.cache.get(LEVELING_CONFIG.guildId);
+    if (guild === undefined) {
+      try {
+        guild = await client.guilds.fetch(LEVELING_CONFIG.guildId);
+      } catch {
+        this.#log.warn(`leveling guild ${LEVELING_CONFIG.guildId} not joined yet`);
+        return;
+      }
+    }
+    const service = new LevelingService({
+      client,
+      guild,
+      store: this.#store.leveling(),
+      config: LEVELING_CONFIG,
+      log: this.#log.child(`leveling:${guild.id}`),
+    });
+    await service.start();
+    this.#leveling = service;
   }
 
   async #checkChannels(client: Client<true>): Promise<void> {
