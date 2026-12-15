@@ -225,11 +225,9 @@ export class LevelingService {
   }
 
   async postWeeklyGraphic(weekKey: string): Promise<void> {
-    const channel = await this.#guild.channels.fetch(this.#config.announcementChannelId);
+    const channel = await this.#guild.channels.fetch(this.#config.weeklyRecapChannelId);
     if (channel?.isSendable() !== true) {
-      throw new Error(
-        `cannot send weekly graphic to channel ${this.#config.announcementChannelId}`,
-      );
+      throw new Error(`cannot send weekly graphic to channel ${this.#config.weeklyRecapChannelId}`);
     }
     const png = await this.#commands.buildWeeklyGraphic(weekKey);
     const attachment = new AttachmentBuilder(png, { name: `weekly-top-${weekKey}.png` });

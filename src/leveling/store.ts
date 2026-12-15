@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { LEVELING_CONFIG, levelProgress, type LevelCurve } from "./config.ts";
+import { LEVELING_CONFIG, dayKeyForTimestamp, levelProgress, type LevelCurve } from "./config.ts";
 
 export type XpSource = "text" | "media" | "reaction" | "voice";
 
@@ -19,14 +19,17 @@ export interface UserXpRecord {
   readonly lastMediaXpAt: number | undefined;
 }
 
-export interface WeeklyXpRecord {
+export interface PeriodXpRecord {
   readonly userId: string;
-  readonly weekKey: string;
   readonly xp: number;
   readonly textXp: number;
   readonly mediaXp: number;
   readonly reactionXp: number;
   readonly voiceXp: number;
+}
+
+export interface WeeklyXpRecord extends PeriodXpRecord {
+  readonly weekKey: string;
 }
 
 export interface MilestoneTitle {
@@ -40,6 +43,7 @@ export interface AwardXpInput {
   readonly source: XpSource;
   readonly amount: number;
   readonly weekKey: string;
+  readonly dayKey?: string;
   readonly timestampMs: number;
   readonly countDelta?: number;
   readonly curve?: LevelCurve;
@@ -106,6 +110,19 @@ CREATE TABLE IF NOT EXISTS leveling_weekly (
 );
 CREATE INDEX IF NOT EXISTS leveling_weekly_rank
   ON leveling_weekly (guild_id, week_key, xp DESC, user_id ASC);
+CREATE TABLE IF NOT EXISTS leveling_daily (
+  guild_id TEXT NOT NULL,
+  day_key TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  xp INTEGER NOT NULL DEFAULT 0,
+  text_xp INTEGER NOT NULL DEFAULT 0,
+  media_xp INTEGER NOT NULL DEFAULT 0,
+  reaction_xp INTEGER NOT NULL DEFAULT 0,
+  voice_xp INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (guild_id, day_key, user_id)
+);
+CREATE INDEX IF NOT EXISTS leveling_daily_rank
+  ON leveling_daily (guild_id, day_key, xp DESC, user_id ASC);
 CREATE TABLE IF NOT EXISTS leveling_titles (
   guild_id TEXT NOT NULL,
   level INTEGER NOT NULL,
@@ -177,6 +194,26 @@ function toUserRecord(row: UserRow): UserXpRecord {
     voiceMinutes: row.voice_minutes,
     lastTextXpAt: row.last_text_xp_at ?? undefined,
     lastMediaXpAt: row.last_media_xp_at ?? undefined,
+  };
+}
+
+interface PeriodRow {
+  user_id: string;
+  xp: number;
+  text_xp: number;
+  media_xp: number;
+  reaction_xp: number;
+  voice_xp: number;
+}
+
+function toPeriodRecord(row: PeriodRow): PeriodXpRecord {
+  return {
+    userId: row.user_id,
+    xp: row.xp,
+    textXp: row.text_xp,
+    mediaXp: row.media_xp,
+    reactionXp: row.reaction_xp,
+    voiceXp: row.voice_xp,
   };
 }
 
@@ -328,6 +365,37 @@ export class LevelingStore {
     return rows.map(toWeeklyRecord);
   }
 
+  getTopDaily(guildId: string, dayKey: string, limit: number): PeriodXpRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT user_id, xp, text_xp, media_xp, reaction_xp, voice_xp
+         FROM leveling_daily
+         WHERE guild_id = ? AND day_key = ? AND xp > 0
+         ORDER BY xp DESC, user_id ASC LIMIT ?`,
+      )
+      .all(guildId, dayKey, limit) as unknown as PeriodRow[];
+    return rows.map(toPeriodRecord);
+  }
+
+  getTopMonthly(guildId: string, monthKey: string, limit: number): PeriodXpRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT user_id,
+           SUM(xp) AS xp,
+           SUM(text_xp) AS text_xp,
+           SUM(media_xp) AS media_xp,
+           SUM(reaction_xp) AS reaction_xp,
+           SUM(voice_xp) AS voice_xp
+         FROM leveling_daily
+         WHERE guild_id = ? AND day_key LIKE ?
+         GROUP BY user_id
+         HAVING SUM(xp) > 0
+         ORDER BY xp DESC, user_id ASC LIMIT ?`,
+      )
+      .all(guildId, `${monthKey}-%`, limit) as unknown as PeriodRow[];
+    return rows.map(toPeriodRecord);
+  }
+
   recordReactionCredit(
     guildId: string,
     messageId: string,
@@ -419,6 +487,30 @@ export class LevelingStore {
         .run(
           input.guildId,
           input.weekKey,
+          input.userId,
+          input.amount,
+          textXp,
+          mediaXp,
+          reactionXp,
+          voiceXp,
+        );
+
+      const dayKey = input.dayKey ?? dayKeyForTimestamp(input.timestampMs);
+      this.#db
+        .prepare(
+          `INSERT INTO leveling_daily (
+             guild_id, day_key, user_id, xp, text_xp, media_xp, reaction_xp, voice_xp
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (guild_id, day_key, user_id) DO UPDATE SET
+             xp = leveling_daily.xp + excluded.xp,
+             text_xp = leveling_daily.text_xp + excluded.text_xp,
+             media_xp = leveling_daily.media_xp + excluded.media_xp,
+             reaction_xp = leveling_daily.reaction_xp + excluded.reaction_xp,
+             voice_xp = leveling_daily.voice_xp + excluded.voice_xp`,
+        )
+        .run(
+          input.guildId,
+          dayKey,
           input.userId,
           input.amount,
           textXp,

@@ -40,6 +40,9 @@ export interface WeeklyEntryData {
 export interface WeeklyGraphicData {
   readonly guildName: string;
   readonly weekRange: string;
+  readonly heading?: string;
+  readonly xpLabel?: string;
+  readonly emptyMessage?: string;
   readonly entries: readonly WeeklyEntryData[];
 }
 
@@ -522,7 +525,7 @@ export async function renderWeeklyGraphic(data: WeeklyGraphicData): Promise<Buff
                 fontSize: 16,
               },
             },
-            "No XP recorded this week.",
+            data.emptyMessage ?? "No XP recorded this week.",
           ),
         ]
       : data.entries.map((entry) => {
@@ -639,7 +642,7 @@ export async function renderWeeklyGraphic(data: WeeklyGraphicData): Promise<Buff
                     letterSpacing: "0.06em",
                   },
                 },
-                "WEEKLY XP",
+                data.xpLabel ?? "WEEKLY XP",
               ),
             ),
           );
@@ -690,7 +693,7 @@ export async function renderWeeklyGraphic(data: WeeklyGraphicData): Promise<Buff
         el(
           "div",
           { style: { fontSize: 30, fontWeight: 700, color: COLORS.text, lineHeight: 1.1 } },
-          "Weekly Top XP",
+          data.heading ?? "Weekly Top XP",
         ),
       ),
       el(

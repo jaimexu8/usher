@@ -17,8 +17,12 @@ import {
 import type { Logger } from "../log.ts";
 import {
   LEVELING_CONFIG,
+  dayKeyForTimestamp,
+  formatDayLabel,
+  formatMonthLabel,
   formatWeekRange,
   levelProgress,
+  monthKeyForTimestamp,
   previousWeekKey,
   weekKeyForTimestamp,
   type LevelingConfig,
@@ -29,7 +33,7 @@ import {
   renderWeeklyGraphic,
   type WeeklyEntryData,
 } from "./render.ts";
-import type { LevelingStore, MilestoneTitle } from "./store.ts";
+import type { LevelingStore, MilestoneTitle, PeriodXpRecord } from "./store.ts";
 
 export interface AllTimeLeaderboardEntry {
   readonly rank: number;
@@ -169,6 +173,18 @@ export function levelingCommandDefinitions(): RESTPostAPIChatInputApplicationCom
           ),
       ),
     new SlashCommandBuilder()
+      .setName("daily")
+      .setDescription("Show today's top XP recap")
+      .setContexts(InteractionContextType.Guild),
+    new SlashCommandBuilder()
+      .setName("weekly")
+      .setDescription("Show this week's top XP recap")
+      .setContexts(InteractionContextType.Guild),
+    new SlashCommandBuilder()
+      .setName("monthly")
+      .setDescription("Show this month's top XP recap")
+      .setContexts(InteractionContextType.Guild),
+    new SlashCommandBuilder()
       .setName("title")
       .setDescription("Manage milestone level titles")
       .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
@@ -258,6 +274,15 @@ export class LevelingCommands {
           break;
         case "leaderboard":
           await this.#leaderboard(interaction);
+          break;
+        case "daily":
+          await this.#publicRecap(interaction, "daily");
+          break;
+        case "weekly":
+          await this.#publicRecap(interaction, "weekly");
+          break;
+        case "monthly":
+          await this.#publicRecap(interaction, "monthly");
           break;
         case "title":
           await this.#title(interaction);
@@ -508,7 +533,7 @@ export class LevelingCommands {
       await this.#postWeeklyGraphic(weekKey);
       await this.#replyEphemeral(
         interaction,
-        `Posted weekly graphic for **${formatWeekRange(weekKey)}** to <#${this.#config.announcementChannelId}>.`,
+        `Posted weekly graphic for **${formatWeekRange(weekKey)}** to <#${this.#config.weeklyRecapChannelId}>.`,
       );
       return;
     }
@@ -521,14 +546,72 @@ export class LevelingCommands {
     });
   }
 
+  async #publicRecap(
+    interaction: ChatInputCommandInteraction,
+    period: "daily" | "weekly" | "monthly",
+  ): Promise<void> {
+    await interaction.deferReply();
+    const now = Date.now();
+    if (period === "daily") {
+      const dayKey = dayKeyForTimestamp(now, this.#config.weeklyTimeZone);
+      const rows = this.#store
+        .getTopDaily(this.#config.guildId, dayKey, 100)
+        .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
+        .slice(0, this.#config.weeklyTopCount);
+      const png = await this.#buildRecapGraphic(rows, {
+        heading: "Daily Top XP",
+        xpLabel: "DAILY XP",
+        emptyMessage: "No XP recorded today.",
+        dateLabel: formatDayLabel(dayKey),
+      });
+      await interaction.editReply({
+        files: [new AttachmentBuilder(png, { name: `daily-${dayKey}.png` })],
+      });
+      return;
+    }
+    if (period === "monthly") {
+      const monthKey = monthKeyForTimestamp(now, this.#config.weeklyTimeZone);
+      const rows = this.#store
+        .getTopMonthly(this.#config.guildId, monthKey, 100)
+        .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
+        .slice(0, this.#config.weeklyTopCount);
+      const png = await this.#buildRecapGraphic(rows, {
+        heading: "Monthly Top XP",
+        xpLabel: "MONTHLY XP",
+        emptyMessage: "No XP recorded this month.",
+        dateLabel: formatMonthLabel(monthKey),
+      });
+      await interaction.editReply({
+        files: [new AttachmentBuilder(png, { name: `monthly-${monthKey}.png` })],
+      });
+      return;
+    }
+    const weekKey = weekKeyForTimestamp(now, this.#config);
+    const png = await this.buildWeeklyGraphic(weekKey);
+    await interaction.editReply({
+      files: [new AttachmentBuilder(png, { name: `weekly-${weekKey}.png` })],
+    });
+  }
+
   async buildWeeklyGraphic(weekKey: string): Promise<Buffer> {
-    const top = this.#store.getTopWeekly(
-      this.#config.guildId,
-      weekKey,
-      this.#config.weeklyTopCount,
-    );
+    const rows = this.#store
+      .getTopWeekly(this.#config.guildId, weekKey, 100)
+      .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
+      .slice(0, this.#config.weeklyTopCount);
+    return this.#buildRecapGraphic(rows, {
+      heading: "Weekly Top XP",
+      xpLabel: "WEEKLY XP",
+      emptyMessage: "No XP recorded this week.",
+      dateLabel: formatWeekRange(weekKey),
+    });
+  }
+
+  async #buildRecapGraphic(
+    rows: readonly PeriodXpRecord[],
+    meta: { heading: string; xpLabel: string; emptyMessage: string; dateLabel: string },
+  ): Promise<Buffer> {
     const entries: WeeklyEntryData[] = await Promise.all(
-      top.map(async (row, index) => {
+      rows.map(async (row, index) => {
         const info = await this.#resolveDisplay(row.userId);
         const avatarDataUri = await fetchAvatarDataUri(info.avatarUrl);
         const user = this.#store.getUser(this.#config.guildId, row.userId);
@@ -551,7 +634,10 @@ export class LevelingCommands {
 
     return renderWeeklyGraphic({
       guildName: this.#guild.name,
-      weekRange: formatWeekRange(weekKey),
+      weekRange: meta.dateLabel,
+      heading: meta.heading,
+      xpLabel: meta.xpLabel,
+      emptyMessage: meta.emptyMessage,
       entries,
     });
   }

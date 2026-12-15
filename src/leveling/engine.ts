@@ -1,6 +1,7 @@
 import type { Logger } from "../log.ts";
 import {
   LEVELING_CONFIG,
+  dayKeyForTimestamp,
   hasLinkOrMedia,
   voiceXpPerMinute,
   weekKeyForTimestamp,
@@ -97,6 +98,7 @@ export class LevelingEngine {
       source,
       amount,
       weekKey: weekKeyForTimestamp(event.timestampMs, this.#config),
+      dayKey: dayKeyForTimestamp(event.timestampMs, this.#config.weeklyTimeZone),
       timestampMs: event.timestampMs,
       curve: this.#config.curve,
     });
@@ -123,6 +125,7 @@ export class LevelingEngine {
       source: "reaction",
       amount: this.#config.reactionXp,
       weekKey: weekKeyForTimestamp(event.timestampMs, this.#config),
+      dayKey: dayKeyForTimestamp(event.timestampMs, this.#config.weeklyTimeZone),
       timestampMs: event.timestampMs,
       curve: this.#config.curve,
     });
@@ -132,6 +135,7 @@ export class LevelingEngine {
 
   tickVoice(channels: readonly VoiceChannelSnapshot[], timestampMs: number): void {
     const weekKey = weekKeyForTimestamp(timestampMs, this.#config);
+    const dayKey = dayKeyForTimestamp(timestampMs, this.#config.weeklyTimeZone);
     for (const channel of channels) {
       const rate = voiceXpPerMinute(channel.eligibleUserIds.length);
       if (rate <= 0) continue;
@@ -142,6 +146,7 @@ export class LevelingEngine {
           source: "voice",
           amount: rate,
           weekKey,
+          dayKey,
           timestampMs,
           countDelta: 1,
           curve: this.#config.curve,

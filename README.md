@@ -39,16 +39,19 @@ An isolated XP and leveling system runs only in guild `401520007227506698` (not 
 - **Notifications**:
   - Regular level-ups are announced in channel `454356608206635009`.
   - Reaching a milestone title threshold posts only the milestone message in the text channel where it occurred, falling back to `783199093232762882` for voice XP or non-sendable channels.
-- **Weekly Top 5 graphic**: Posted every Sunday at 12:00 PM `America/New_York` in channel `783199093232762882`.
+- **Weekly Top 5 graphic**: Posted every Sunday at 12:00 PM `America/New_York` in channel `434136230406651905`.
 
 ### Leveling Slash Commands
 
 | Command                         | Description                                                                                      | Access        |
 | ------------------------------- | ------------------------------------------------------------------------------------------------ | ------------- |
 | `/rank [user]`                  | Render a dark PNG rank card with level, milestone title, progress bar, weekly XP, and voice time | Everyone      |
-| `/leaderboard [period]`         | All-time (grouped under all milestone title headers) or This week (top 10)                       | Everyone      |
+| `/leaderboard [period]`         | All-time (paginated, grouped under milestone titles) or This week (top 10)                       | Everyone      |
+| `/daily`                        | Post today's top 5 XP recap graphic                                                              | Everyone      |
+| `/weekly`                       | Post this week's top 5 XP recap graphic                                                          | Everyone      |
+| `/monthly`                      | Post this month's top 5 XP recap graphic                                                         | Everyone      |
 | `/title list`                   | List all configured milestone levels and titles                                                  | Manage Server |
-| `/title set <level> <name>`     | Set or rename the milestone title unlocked at `level` (updates SQLite immediately)               | Manage Server |
+| `/title set <level> <name>`     | Set or rename the milestone title unlocked at `level` (0-1000, updates SQLite immediately)       | Manage Server |
 | `/title remove <level>`         | Remove the milestone title at `level`                                                            | Manage Server |
 | `/weekly-recap [period] [post]` | Preview (`post: false`) or publicly post (`post: true`) the weekly top 5 graphic                 | Manage Server |
 

@@ -5,9 +5,13 @@ import { replayBackfillMessages } from "../src/leveling/backfill.ts";
 import { formatAllTimeLeaderboard } from "../src/leveling/commands.ts";
 import {
   LEVELING_CONFIG,
+  dayKeyForTimestamp,
+  formatDayLabel,
+  formatMonthLabel,
   formatWeekRange,
   hasLinkOrMedia,
   levelProgress,
+  monthKeyForTimestamp,
   previousWeekKey,
   totalXpForLevel,
   voiceXpPerMinute,
@@ -87,6 +91,59 @@ describe("leveling math & schedule", () => {
     assert.equal(weekKeyForTimestamp(wednesday), "2026-12-13");
     assert.equal(previousWeekKey("2026-12-13"), "2026-12-06");
     assert.equal(formatWeekRange("2026-12-06"), "Dec 6 - Dec 13");
+    assert.equal(dayKeyForTimestamp(atNoon), "2026-12-13");
+    assert.equal(monthKeyForTimestamp(atNoon), "2026-12");
+    assert.equal(formatDayLabel("2026-12-13"), "Dec 13, 2026");
+    assert.equal(formatMonthLabel("2026-12"), "December 2026");
+  });
+
+  it("tracks daily and monthly XP buckets in SQLite", () => {
+    const store = makeStore();
+    const d1 = Date.parse("2026-12-14T18:00:00Z");
+    const d2 = Date.parse("2026-12-15T18:00:00Z");
+    store.awardXp({
+      guildId: LEVELING_CONFIG.guildId,
+      userId: "u1",
+      source: "text",
+      amount: 15,
+      weekKey: weekKeyForTimestamp(d1),
+      dayKey: dayKeyForTimestamp(d1),
+      timestampMs: d1,
+    });
+    store.awardXp({
+      guildId: LEVELING_CONFIG.guildId,
+      userId: "u1",
+      source: "media",
+      amount: 30,
+      weekKey: weekKeyForTimestamp(d2),
+      dayKey: dayKeyForTimestamp(d2),
+      timestampMs: d2,
+    });
+    store.awardXp({
+      guildId: LEVELING_CONFIG.guildId,
+      userId: "u2",
+      source: "text",
+      amount: 15,
+      weekKey: weekKeyForTimestamp(d2),
+      dayKey: dayKeyForTimestamp(d2),
+      timestampMs: d2,
+    });
+
+    const daily = store.getTopDaily(LEVELING_CONFIG.guildId, "2026-12-15", 5);
+    assert.equal(daily.length, 2);
+    const firstDaily = daily[0];
+    assert.ok(firstDaily !== undefined);
+    assert.equal(firstDaily.userId, "u1");
+    assert.equal(firstDaily.xp, 30);
+
+    const monthly = store.getTopMonthly(LEVELING_CONFIG.guildId, "2026-12", 5);
+    assert.equal(monthly.length, 2);
+    const [m1, m2] = monthly;
+    assert.ok(m1 !== undefined && m2 !== undefined);
+    assert.equal(m1.userId, "u1");
+    assert.equal(m1.xp, 45);
+    assert.equal(m2.userId, "u2");
+    assert.equal(m2.xp, 15);
   });
 });
 

@@ -8,6 +8,7 @@ export interface LevelingConfig {
   readonly guildId: string;
   readonly levelUpChannelId: string;
   readonly announcementChannelId: string;
+  readonly weeklyRecapChannelId: string;
   readonly textXp: number;
   readonly textCooldownMs: number;
   readonly mediaXp: number;
@@ -26,6 +27,7 @@ export const LEVELING_CONFIG: LevelingConfig = {
   guildId: "401520007227506698",
   levelUpChannelId: "454356608206635009",
   announcementChannelId: "783199093232762882",
+  weeklyRecapChannelId: "434136230406651905",
   textXp: 15,
   textCooldownMs: 30_000,
   mediaXp: 30,
@@ -194,4 +196,39 @@ export function formatWeekRange(weekKey: string): string {
     }).format(new Date(Date.UTC(year, month - 1, day)));
   };
   return `${formatShort(weekKey)} - ${formatShort(endKey)}`;
+}
+
+export function dayKeyForTimestamp(
+  timestampMs: number,
+  timeZone: string = LEVELING_CONFIG.weeklyTimeZone,
+): string {
+  const local = localDateParts(timestampMs, timeZone);
+  return `${String(local.year).padStart(4, "0")}-${String(local.month).padStart(2, "0")}-${String(local.day).padStart(2, "0")}`;
+}
+
+export function monthKeyForTimestamp(
+  timestampMs: number,
+  timeZone: string = LEVELING_CONFIG.weeklyTimeZone,
+): string {
+  const local = localDateParts(timestampMs, timeZone);
+  return `${String(local.year).padStart(4, "0")}-${String(local.month).padStart(2, "0")}`;
+}
+
+export function formatDayLabel(dayKey: string): string {
+  const [year = 0, month = 1, day = 1] = dayKey.split("-").map(Number);
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, day)));
+}
+
+export function formatMonthLabel(monthKey: string): string {
+  const [year = 0, month = 1] = monthKey.split("-").map(Number);
+  return new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, 1)));
 }
