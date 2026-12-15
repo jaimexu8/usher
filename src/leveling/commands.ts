@@ -1,5 +1,9 @@
 import {
+  ActionRowBuilder,
   AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType,
   EmbedBuilder,
   InteractionContextType,
   MessageFlags,
@@ -34,30 +38,39 @@ export interface AllTimeLeaderboardEntry {
   readonly xp: number;
 }
 
-const MAX_EMBED_DESCRIPTION = 3_800;
-const MAX_TOTAL_EMBED_CHARS = 5_800;
+const DEFAULT_MAX_LINES_PER_PAGE = 15;
+const DEFAULT_MAX_CHARS_PER_PAGE = 1_500;
+const PAGINATION_TIMEOUT_MS = 5 * 60_000;
 
 export function formatAllTimeLeaderboard(
   entries: readonly AllTimeLeaderboardEntry[],
   titles: readonly MilestoneTitle[],
-  maxChunkLength: number = MAX_EMBED_DESCRIPTION,
+  options: { maxLinesPerPage?: number; maxCharsPerPage?: number } = {},
 ): string[] {
-  if (entries.length === 0 && titles.length === 0) {
+  const maxLinesPerPage = options.maxLinesPerPage ?? DEFAULT_MAX_LINES_PER_PAGE;
+  const maxCharsPerPage = options.maxCharsPerPage ?? DEFAULT_MAX_CHARS_PER_PAGE;
+  const activeEntries = entries.filter((entry) => entry.xp > 0);
+
+  if (activeEntries.length === 0 && titles.length === 0) {
     return ["No XP recorded yet."];
   }
 
+  interface Section {
+    header: string | undefined;
+    lines: string[];
+  }
+
+  const formatEntry = (entry: AllTimeLeaderboardEntry): string =>
+    `**#${entry.rank}** ${escapeMarkdown(entry.displayName)} — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`;
+
   const sortedTitles = [...titles].sort((a, b) => a.level - b.level);
-  const sections: string[] = [];
+  const sections: Section[] = [];
 
   if (sortedTitles.length === 0) {
-    sections.push(
-      entries
-        .map(
-          (entry) =>
-            `**#${entry.rank}** ${escapeMarkdown(entry.displayName)} — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`,
-        )
-        .join("\n"),
-    );
+    sections.push({
+      header: undefined,
+      lines: activeEntries.map(formatEntry),
+    });
   } else {
     for (let i = sortedTitles.length - 1; i >= 0; i--) {
       const current = sortedTitles[i];
@@ -65,90 +78,73 @@ export function formatAllTimeLeaderboard(
       const next = sortedTitles[i + 1];
       const rangeLabel =
         next === undefined ? `Level ${current.level}+` : `Level ${current.level}-${next.level - 1}`;
-      const members = entries.filter(
+      const members = activeEntries.filter(
         (entry) => entry.level >= current.level && (next === undefined || entry.level < next.level),
       );
-      const header = `### ${escapeMarkdown(current.title)} (${rangeLabel})`;
-      const body =
-        members.length === 0
-          ? "*None*"
-          : members
-              .map(
-                (entry) =>
-                  `**#${entry.rank}** ${escapeMarkdown(entry.displayName)} — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`,
-              )
-              .join("\n");
-      sections.push(`${header}\n${body}`);
+      sections.push({
+        header: `### ${escapeMarkdown(current.title)} (${rangeLabel})`,
+        lines: members.length === 0 ? ["*None*"] : members.map(formatEntry),
+      });
     }
 
     const lowestTitle = sortedTitles[0];
     if (lowestTitle !== undefined) {
-      const below = entries.filter((entry) => entry.level < lowestTitle.level);
+      const below = activeEntries.filter((entry) => entry.level < lowestTitle.level);
       if (below.length > 0) {
-        const header = `### Level 0-${lowestTitle.level - 1}`;
-        const body = below
-          .map(
-            (entry) =>
-              `**#${entry.rank}** ${escapeMarkdown(entry.displayName)} — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`,
-          )
-          .join("\n");
-        sections.push(`${header}\n${body}`);
+        sections.push({
+          header: `### Level 0-${lowestTitle.level - 1}`,
+          lines: below.map(formatEntry),
+        });
       }
     }
   }
 
-  const chunks: string[] = [];
-  let currentChunk = "";
-  let totalChars = 0;
+  const pages: string[] = [];
+  let currentLines: string[] = [];
+  let currentChars = 0;
 
-  const pushLine = (line: string): boolean => {
-    const separator = currentChunk === "" ? "" : "\n";
-    if (currentChunk.length + separator.length + line.length <= maxChunkLength) {
-      if (totalChars + separator.length + line.length > MAX_TOTAL_EMBED_CHARS) return false;
-      currentChunk += separator + line;
-      totalChars += separator.length + line.length;
-      return true;
+  const flush = (): void => {
+    if (currentLines.length > 0) {
+      pages.push(currentLines.join("\n"));
+      currentLines = [];
+      currentChars = 0;
     }
-    if (currentChunk !== "") {
-      chunks.push(currentChunk);
-      currentChunk = "";
-    }
-    if (chunks.length >= 10 || totalChars + line.length > MAX_TOTAL_EMBED_CHARS) return false;
-    currentChunk = line.slice(0, maxChunkLength);
-    totalChars += currentChunk.length;
-    return true;
+  };
+
+  const canFit = (linesToAdd: readonly string[]): boolean => {
+    if (currentLines.length + linesToAdd.length > maxLinesPerPage) return false;
+    const extraChars =
+      (currentLines.length === 0 ? 0 : 1) +
+      linesToAdd.reduce((sum, line) => sum + line.length, 0) +
+      Math.max(0, linesToAdd.length - 1);
+    return currentChars + extraChars <= maxCharsPerPage;
+  };
+
+  const appendLine = (line: string): void => {
+    currentChars += (currentLines.length === 0 ? 0 : 1) + line.length;
+    currentLines.push(line);
   };
 
   for (const section of sections) {
-    const separator = currentChunk === "" ? "" : "\n\n";
-    if (
-      currentChunk.length + separator.length + section.length <= maxChunkLength &&
-      totalChars + separator.length + section.length <= MAX_TOTAL_EMBED_CHARS
-    ) {
-      currentChunk += separator + section;
-      totalChars += separator.length + section.length;
-      continue;
+    const firstLine = section.lines[0];
+    if (firstLine === undefined) continue;
+    const opening = section.header === undefined ? [firstLine] : [section.header, firstLine];
+    if (currentLines.length > 0 && !canFit(opening)) {
+      flush();
     }
-    if (currentChunk !== "") {
-      chunks.push(currentChunk);
-      currentChunk = "";
+    if (section.header !== undefined) {
+      appendLine(section.header);
     }
-    if (chunks.length >= 10) break;
-    if (section.length <= maxChunkLength && totalChars + section.length <= MAX_TOTAL_EMBED_CHARS) {
-      currentChunk = section;
-      totalChars += section.length;
-      continue;
-    }
-    for (const line of section.split("\n")) {
-      if (!pushLine(line)) break;
+    for (const line of section.lines) {
+      if (currentLines.length > 0 && !canFit([line])) {
+        flush();
+      }
+      appendLine(line);
     }
   }
 
-  if (currentChunk !== "" && chunks.length < 10) {
-    chunks.push(currentChunk);
-  }
-
-  return chunks.length === 0 ? ["No XP recorded yet."] : chunks;
+  flush();
+  return pages.length === 0 ? ["No XP recorded yet."] : pages;
 }
 
 export function levelingCommandDefinitions(): RESTPostAPIChatInputApplicationCommandsJSONBody[] {
@@ -385,17 +381,19 @@ export class LevelingCommands {
 
     if (period === "weekly") {
       const weekKey = weekKeyForTimestamp(Date.now(), this.#config);
-      const top = this.#store.getTopWeekly(this.#config.guildId, weekKey, 10);
-      const lines = await Promise.all(
-        top.map(async (entry, index) => {
-          const info = await this.#resolveDisplay(entry.userId);
-          const user = this.#store.getUser(this.#config.guildId, entry.userId);
-          const level = user?.level ?? 0;
-          const title = this.#store.getTitleForLevel(this.#config.guildId, level)?.title;
-          const titleSuffix = title === undefined ? "" : ` · ${escapeMarkdown(title)}`;
-          return `**#${index + 1}** ${escapeMarkdown(info.displayName)} — **+${entry.xp.toLocaleString("en-US")} XP** (Lvl ${level}${titleSuffix})`;
-        }),
-      );
+      const top = this.#store
+        .getTopWeekly(this.#config.guildId, weekKey, 100)
+        .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
+        .slice(0, 10);
+      const lines = top.map((entry, index) => {
+        const member = this.#guild.members.cache.get(entry.userId);
+        const displayName = member?.displayName ?? entry.userId;
+        const user = this.#store.getUser(this.#config.guildId, entry.userId);
+        const level = user?.level ?? 0;
+        const title = this.#store.getTitleForLevel(this.#config.guildId, level)?.title;
+        const titleSuffix = title === undefined ? "" : ` · ${escapeMarkdown(title)}`;
+        return `**#${index + 1}** ${escapeMarkdown(displayName)} — **+${entry.xp.toLocaleString("en-US")} XP** (Lvl ${level}${titleSuffix})`;
+      });
       const embed = new EmbedBuilder()
         .setColor(0x161922)
         .setTitle(`Weekly Leaderboard (${formatWeekRange(weekKey)})`)
@@ -404,26 +402,65 @@ export class LevelingCommands {
       return;
     }
 
-    const allUsers = this.#store.getTopAllTime(this.#config.guildId, 1_000);
+    const activeMembers = this.#store
+      .getTopAllTime(this.#config.guildId, 1_000)
+      .filter((entry) => entry.xp > 0 && this.#guild.members.cache.has(entry.userId));
     const titles = this.#store.listTitles(this.#config.guildId);
-    const entries: AllTimeLeaderboardEntry[] = await Promise.all(
-      allUsers.map(async (entry, index) => {
-        const info = await this.#resolveDisplay(entry.userId);
-        return {
-          rank: index + 1,
-          displayName: info.displayName,
-          level: entry.level,
-          xp: entry.xp,
-        };
-      }),
-    );
-    const chunks = formatAllTimeLeaderboard(entries, titles);
-    const embeds = chunks.map((description, index) => {
-      const embed = new EmbedBuilder().setColor(0x161922).setDescription(description);
-      if (index === 0) embed.setTitle(`${this.#guild.name} Leaderboard`);
-      return embed;
+    const entries: AllTimeLeaderboardEntry[] = activeMembers.map((entry, index) => ({
+      rank: index + 1,
+      displayName: this.#guild.members.cache.get(entry.userId)?.displayName ?? entry.userId,
+      level: entry.level,
+      xp: entry.xp,
+    }));
+    const pages = formatAllTimeLeaderboard(entries, titles);
+
+    let page = 0;
+    const renderPage = (pageIndex: number, disabled = false) => {
+      const embed = new EmbedBuilder()
+        .setColor(0x161922)
+        .setTitle(`${this.#guild.name} Leaderboard`)
+        .setDescription(pages[pageIndex] ?? "No XP recorded yet.");
+      if (pages.length > 1) {
+        embed.setFooter({ text: `Page ${pageIndex + 1} of ${pages.length}` });
+      }
+      if (pages.length <= 1) {
+        return { embeds: [embed], components: [] };
+      }
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId("lb:prev")
+          .setLabel("Previous")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(disabled || pageIndex === 0),
+        new ButtonBuilder()
+          .setCustomId("lb:next")
+          .setLabel("Next")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(disabled || pageIndex >= pages.length - 1),
+      );
+      return { embeds: [embed], components: [row] };
+    };
+
+    const reply = await interaction.editReply(renderPage(page));
+    if (pages.length <= 1) return;
+
+    const collector = reply.createMessageComponentCollector({
+      componentType: ComponentType.Button,
+      time: PAGINATION_TIMEOUT_MS,
     });
-    await interaction.editReply({ embeds });
+    collector.on("collect", (buttonInteraction) => {
+      if (buttonInteraction.customId === "lb:prev" && page > 0) {
+        page -= 1;
+      } else if (buttonInteraction.customId === "lb:next" && page < pages.length - 1) {
+        page += 1;
+      }
+      void buttonInteraction.update(renderPage(page)).catch((error: unknown) => {
+        this.#log.error("failed to update leaderboard page", error);
+      });
+    });
+    collector.on("end", () => {
+      void interaction.editReply(renderPage(page, true)).catch(() => undefined);
+    });
   }
 
   async #title(interaction: ChatInputCommandInteraction): Promise<void> {

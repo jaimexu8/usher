@@ -32,6 +32,22 @@ import { loadDefaultTitles } from "./titles-file.ts";
 
 const WEEKLY_CHECK_INTERVAL_MS = 60_000;
 
+export interface VoiceMemberState {
+  readonly id: string;
+  readonly isBot: boolean;
+  readonly selfMute: boolean;
+  readonly selfDeaf: boolean;
+}
+
+export function eligibleVoiceUserIds(members: readonly VoiceMemberState[]): string[] {
+  const eligible: string[] = [];
+  for (const member of members) {
+    if (member.isBot || member.selfMute || member.selfDeaf) continue;
+    eligible.push(member.id);
+  }
+  return eligible;
+}
+
 export interface LevelingServiceDeps {
   readonly client: Client<true>;
   readonly guild: Guild;
@@ -167,12 +183,14 @@ export class LevelingService {
         continue;
       }
       if (channel.id === afkChannelId) continue;
-      const eligibleUserIds: string[] = [];
-      for (const member of channel.members.values()) {
-        if (member.user.bot) continue;
-        if (member.voice.selfMute === true || member.voice.selfDeaf === true) continue;
-        eligibleUserIds.push(member.id);
-      }
+      const eligibleUserIds = eligibleVoiceUserIds(
+        [...channel.members.values()].map((member) => ({
+          id: member.id,
+          isBot: member.user.bot,
+          selfMute: member.voice.selfMute === true,
+          selfDeaf: member.voice.selfDeaf === true,
+        })),
+      );
       if (eligibleUserIds.length >= this.#config.voiceMinEligibleUsers) {
         snapshots.push({ channelId: channel.id, eligibleUserIds });
       }

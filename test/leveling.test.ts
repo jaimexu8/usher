@@ -20,6 +20,7 @@ import {
   type MilestoneAnnouncement,
 } from "../src/leveling/engine.ts";
 import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
+import { eligibleVoiceUserIds } from "../src/leveling/service.ts";
 import { LevelingStore } from "../src/leveling/store.ts";
 import type { Logger } from "../src/log.ts";
 
@@ -282,6 +283,43 @@ describe("LevelingEngine", () => {
       undefined,
     );
   });
+
+  it("awards voice XP only to eligible users based on eligible headcount", () => {
+    const store = makeStore();
+    const engine = new LevelingEngine({
+      store,
+      announceLevelUp: () => Promise.resolve(),
+      announceMilestone: () => Promise.resolve(),
+      log: silentLog,
+    });
+    const now = Date.parse("2026-12-14T18:00:00Z");
+
+    const oneEligible = eligibleVoiceUserIds([
+      { id: "u1", isBot: false, selfMute: false, selfDeaf: false },
+      { id: "u2", isBot: false, selfMute: true, selfDeaf: false },
+      { id: "u3", isBot: false, selfMute: false, selfDeaf: true },
+      { id: "bot", isBot: true, selfMute: false, selfDeaf: false },
+    ]);
+    assert.deepEqual(oneEligible, ["u1"]);
+    engine.tickVoice([{ channelId: "vc1", eligibleUserIds: oneEligible }], now);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u1"), undefined);
+
+    const threeEligible = eligibleVoiceUserIds([
+      { id: "u1", isBot: false, selfMute: false, selfDeaf: false },
+      { id: "u2", isBot: false, selfMute: false, selfDeaf: false },
+      { id: "u3", isBot: false, selfMute: false, selfDeaf: false },
+      { id: "u4", isBot: false, selfMute: true, selfDeaf: false },
+      { id: "u5", isBot: false, selfMute: false, selfDeaf: true },
+    ]);
+    assert.deepEqual(threeEligible, ["u1", "u2", "u3"]);
+    engine.tickVoice([{ channelId: "vc1", eligibleUserIds: threeEligible }], now + 60_000);
+
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u1")?.voiceXp, 2);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u2")?.voiceXp, 2);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u3")?.voiceXp, 2);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u4"), undefined);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u5"), undefined);
+  });
 });
 
 describe("backfill replay", () => {
@@ -381,12 +419,13 @@ describe("PNG renderers", () => {
 });
 
 describe("all-time leaderboard formatting", () => {
-  it("groups users under all milestone title headers in descending order", () => {
-    const chunks = formatAllTimeLeaderboard(
+  it("groups users under all milestone title headers without extra blank lines and excludes 0 XP", () => {
+    const pages = formatAllTimeLeaderboard(
       [
         { rank: 1, displayName: "Alice", level: 25, xp: 10_000 },
         { rank: 2, displayName: "Bob", level: 12, xp: 2_500 },
         { rank: 3, displayName: "Charlie", level: 4, xp: 500 },
+        { rank: 4, displayName: "Ghost", level: 0, xp: 0 },
       ],
       [
         { level: 10, title: "Tier 10" },
@@ -395,9 +434,11 @@ describe("all-time leaderboard formatting", () => {
       ],
     );
 
-    assert.equal(chunks.length, 1);
-    const body = chunks[0];
+    assert.equal(pages.length, 1);
+    const body = pages[0];
     assert.ok(body !== undefined);
+    assert.equal(body.includes("\n\n"), false);
+    assert.equal(body.includes("Ghost"), false);
     assert.ok(body.includes("### Tier 30 (Level 30+)\n*None*"));
     assert.ok(body.includes("### Tier 20 (Level 20-29)\n**#1** Alice"));
     assert.ok(body.includes("### Tier 10 (Level 10-19)\n**#2** Bob"));
@@ -407,17 +448,26 @@ describe("all-time leaderboard formatting", () => {
     assert.ok(body.indexOf("Tier 10") < body.indexOf("Level 0-9"));
   });
 
-  it("splits across multiple embeds when exceeding chunk length", () => {
-    const entries = Array.from({ length: 20 }, (_, i) => ({
+  it("paginates cleanly without orphaned section headers", () => {
+    const entries = Array.from({ length: 12 }, (_, i) => ({
       rank: i + 1,
       displayName: `Member_${i + 1}`,
-      level: 10,
+      level: i < 6 ? 20 : 10,
       xp: 2_000 - i,
     }));
-    const chunks = formatAllTimeLeaderboard(entries, [{ level: 10, title: "Tier 10" }], 250);
-    assert.ok(chunks.length > 1);
-    for (const chunk of chunks) {
-      assert.ok(chunk.length <= 250);
+    const pages = formatAllTimeLeaderboard(
+      entries,
+      [
+        { level: 10, title: "Tier 10" },
+        { level: 20, title: "Tier 20" },
+      ],
+      { maxLinesPerPage: 8, maxCharsPerPage: 1_500 },
+    );
+    assert.ok(pages.length > 1);
+    for (const page of pages) {
+      const lines = page.split("\n");
+      assert.ok(lines.length <= 8);
+      assert.equal(lines.at(-1)?.startsWith("### "), false);
     }
   });
 });
