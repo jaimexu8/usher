@@ -60,3 +60,31 @@ test("skins and emojis", () => {
   assert.deepEqual(store.getSkin("a"), { hash: undefined, checkedAt: 6 });
   assert.equal(store.skinInUse("abc"), false);
 });
+
+test("guildLedger isolates member records and kv keys per guild", () => {
+  const store = new Store(":memory:");
+  const guildA = store.guildLedger("401520007227506698");
+  const guildB = store.guildLedger("999999999999999999");
+
+  store.saveMember("u1", { roleIds: ["primary"], nickname: "PrimaryNick", joinedAt: 100 });
+  store.setValue("members_seeded", "1");
+
+  assert.equal(guildA.getMember("u1"), undefined);
+  assert.equal(guildA.getValue("members_seeded"), undefined);
+
+  guildA.saveMember("u1", { roleIds: ["a1"], nickname: "ja morant", joinedAt: 200 });
+  guildA.setValue("members_seeded", "1");
+
+  assert.deepEqual(store.getMember("u1"), {
+    roleIds: ["primary"],
+    nickname: "PrimaryNick",
+    joinedAt: 100,
+  });
+  assert.deepEqual(guildA.getMember("u1"), {
+    roleIds: ["a1"],
+    nickname: "ja morant",
+    joinedAt: 200,
+  });
+  assert.equal(guildB.getMember("u1"), undefined);
+  assert.equal(guildB.getValue("members_seeded"), undefined);
+});

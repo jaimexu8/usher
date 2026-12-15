@@ -5,6 +5,7 @@ import {
   formatWelcome,
   isNewJoin,
   Membership,
+  pickLeastUsedNickname,
   rolesToGrant,
   type MemberHandle,
 } from "../src/discord/members.ts";
@@ -26,11 +27,14 @@ function fakeMember(
 ): FakeMember {
   const added: string[] = [];
   const nicknames: string[] = [];
+  let currentNickname: string | null = options.nickname ?? null;
   return {
     id,
     bot: options.bot ?? false,
     joinedAt,
-    nickname: options.nickname ?? null,
+    get nickname() {
+      return currentNickname;
+    },
     roleIds: options.roleIds ?? [],
     canSetNickname: options.canSetNickname ?? true,
     added,
@@ -40,6 +44,7 @@ function fakeMember(
       return Promise.resolve();
     },
     setNickname: (nickname) => {
+      currentNickname = nickname;
       nicknames.push(nickname);
       return Promise.resolve();
     },
@@ -216,4 +221,91 @@ test("bots are ignored", async () => {
   assert.deepEqual(bot.added, []);
   assert.deepEqual(sent, []);
   assert.equal(store.getMember("b"), undefined);
+});
+
+test("pickLeastUsedNickname picks fewest-used candidate and breaks ties randomly", () => {
+  const candidates = ["demarcus cousins", "lamelo ball", "ja morant"];
+  assert.equal(pickLeastUsedNickname([], ["ja morant"]), undefined);
+  assert.equal(
+    pickLeastUsedNickname(candidates, [
+      "demarcus cousins",
+      "DEMARCUS COUSINS",
+      "ja morant",
+      null,
+      "other",
+    ]),
+    "lamelo ball",
+  );
+  assert.equal(
+    pickLeastUsedNickname(candidates, ["demarcus cousins", "ja morant"], () => 0),
+    "lamelo ball",
+  );
+  assert.equal(
+    pickLeastUsedNickname(candidates, ["ja morant"], () => 0),
+    "demarcus cousins",
+  );
+  assert.equal(
+    pickLeastUsedNickname(candidates, ["ja morant"], () => 0.99),
+    "lamelo ball",
+  );
+  assert.equal(
+    pickLeastUsedNickname(candidates, [], () => 0.99),
+    "ja morant",
+  );
+});
+
+test("first-join role and least-used nickname apply only to first-time joiners without welcome", async () => {
+  const store = new Store(":memory:");
+  const guildLedger = store.guildLedger("401520007227506698");
+  const existing1 = fakeMember("existing1", 1_000, {
+    roleIds: ["10"],
+    nickname: "demarcus cousins",
+  });
+  const existing2 = fakeMember("existing2", 1_000, { roleIds: ["20"] });
+  const members: FakeMember[] = [existing1, existing2];
+  const membership = new Membership({
+    ledger: guildLedger,
+    firstJoinRoleId: "404406796346982400",
+    firstJoinNicknames: ["demarcus cousins", "lamelo ball", "ja morant"],
+    listNicknames: () => members.filter((m) => !m.bot).map((m) => m.nickname),
+    random: () => 0,
+    canAssign: (roleId) => roleId !== TOO_HIGH,
+    log: silentLogger,
+  });
+
+  await membership.sync(members);
+  assert.deepEqual(existing1.added, []);
+  assert.deepEqual(existing1.nicknames, []);
+  assert.deepEqual(existing2.added, []);
+  assert.deepEqual(existing2.nicknames, []);
+
+  const firstNew = fakeMember("new1", 2_000);
+  members.push(firstNew);
+  await membership.joined(firstNew);
+  assert.deepEqual(firstNew.added, ["404406796346982400"]);
+  assert.deepEqual(firstNew.nicknames, ["lamelo ball"]);
+  assert.deepEqual(guildLedger.getMember("new1"), {
+    roleIds: ["404406796346982400"],
+    nickname: "lamelo ball",
+    joinedAt: 2_000,
+  });
+
+  const secondNew = fakeMember("new2", 3_000);
+  members.push(secondNew);
+  await membership.joined(secondNew);
+  assert.deepEqual(secondNew.added, ["404406796346982400"]);
+  assert.deepEqual(secondNew.nicknames, ["ja morant"]);
+
+  const returningWithNoNick = fakeMember("existing2", 4_000);
+  await membership.joined(returningWithNoNick);
+  assert.deepEqual(returningWithNoNick.added, ["20"]);
+  assert.deepEqual(returningWithNoNick.nicknames, []);
+
+  await membership.updated(
+    fakeMember("new1", 2_000, { roleIds: ["404406796346982400", "55"], nickname: "custom nick" }),
+  );
+  const returningNew1 = fakeMember("new1", 5_000);
+  await membership.joined(returningNew1);
+  assert.deepEqual(returningNew1.added, ["404406796346982400", "55"]);
+  assert.deepEqual(returningNew1.nicknames, ["custom nick"]);
 });

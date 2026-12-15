@@ -30,6 +30,20 @@ import { Store } from "./store.ts";
 
 const TOUCH_INTERVAL_MS = 60_000;
 
+interface ExtraGuildOnboarding {
+  readonly guildId: string;
+  readonly firstJoinRoleId: string;
+  readonly firstJoinNicknames: readonly string[];
+}
+
+const EXTRA_GUILD_ONBOARDING: readonly ExtraGuildOnboarding[] = [
+  {
+    guildId: "401520007227506698",
+    firstJoinRoleId: "404406796346982400",
+    firstJoinNicknames: ["demarcus cousins", "lamelo ball", "ja morant"],
+  },
+];
+
 interface Presence {
   status: PresenceStatusData;
   text: string;
@@ -46,7 +60,7 @@ export class Bot {
   #counter: CounterChannel | undefined;
   #status: StatusMessage | undefined;
   #playerLog: PlayerLog | undefined;
-  #membership: Membership | undefined;
+  readonly #memberships = new Map<string, Membership>();
   #presence: Coalescer<Presence> | undefined;
   #lagMonitor: LagMonitor | undefined;
   #deathLog: LogTailer | undefined;
@@ -109,6 +123,7 @@ export class Bot {
     });
     await this.#playerLog.verify();
     await this.#startMembership(readyClient, guild);
+    await this.#startExtraMemberships(readyClient);
     this.#presence = new Coalescer<Presence>({
       limit: { count: 4, windowMs: 20_000 },
       equals: (a, b) => a.status === b.status && a.text === b.text,
@@ -228,7 +243,7 @@ export class Bot {
     this.#status?.dispose();
     await this.#playerLog?.idle();
     this.#playerLog?.dispose();
-    await this.#membership?.idle();
+    await Promise.all([...this.#memberships.values()].map((membership) => membership.idle()));
     await this.#client.destroy();
     this.#store.close();
   }
@@ -245,7 +260,60 @@ export class Bot {
       canAssign: roleAssigner(guild),
       log: this.#log.child("members"),
     });
-    this.#membership = membership;
+    await this.#attachMembership(client, guild, membership);
+  }
+
+  async #startExtraMemberships(client: Client<true>): Promise<void> {
+    const extraByGuild = new Map<string, ExtraGuildOnboarding>();
+    for (const onboarding of EXTRA_GUILD_ONBOARDING) {
+      if (onboarding.guildId === this.#config.guildId) continue;
+      extraByGuild.set(onboarding.guildId, onboarding);
+      let extraGuild = client.guilds.cache.get(onboarding.guildId);
+      if (extraGuild === undefined) {
+        try {
+          extraGuild = await client.guilds.fetch(onboarding.guildId);
+        } catch {
+          this.#log.warn(`guild ${onboarding.guildId} not joined yet; waiting for invite`);
+          continue;
+        }
+      }
+      await this.#startExtraMembership(client, extraGuild, onboarding);
+    }
+    if (extraByGuild.size > 0) {
+      client.on(Events.GuildCreate, (joinedGuild) => {
+        const onboarding = extraByGuild.get(joinedGuild.id);
+        if (onboarding === undefined || this.#shuttingDown) return;
+        if (this.#memberships.has(joinedGuild.id)) return;
+        void this.#startExtraMembership(client, joinedGuild, onboarding).catch((error: unknown) => {
+          this.#log.error(`failed to start membership for guild ${joinedGuild.id}`, error);
+        });
+      });
+    }
+  }
+
+  async #startExtraMembership(
+    client: Client<true>,
+    guild: Guild,
+    onboarding: ExtraGuildOnboarding,
+  ): Promise<void> {
+    const membership = new Membership({
+      ledger: this.#store.guildLedger(guild.id),
+      firstJoinRoleId: onboarding.firstJoinRoleId,
+      firstJoinNicknames: onboarding.firstJoinNicknames,
+      listNicknames: () =>
+        guild.members.cache.filter((member) => !member.user.bot).map((member) => member.nickname),
+      canAssign: roleAssigner(guild),
+      log: this.#log.child(`members:${guild.id}`),
+    });
+    await this.#attachMembership(client, guild, membership);
+  }
+
+  async #attachMembership(
+    client: Client<true>,
+    guild: Guild,
+    membership: Membership,
+  ): Promise<void> {
+    this.#memberships.set(guild.id, membership);
     await membership.verify(guild);
     const ours = (member: GuildMember) => member.guild.id === guild.id && !this.#shuttingDown;
     client.on(Events.GuildMemberAdd, (member) => {

@@ -36,17 +36,53 @@ export interface MemberHandle {
 
 export interface MembershipDeps {
   ledger: MemberLedger;
-  welcome: ChannelResolver;
-  welcomeLabel: string;
-  joinRoleId: string | undefined;
+  welcome?: ChannelResolver | undefined;
+  welcomeLabel?: string | undefined;
+  joinRoleId?: string | undefined;
+  firstJoinRoleId?: string | undefined;
+  firstJoinNicknames?: readonly string[] | undefined;
+  listNicknames?: (() => Iterable<string | null>) | undefined;
+  random?: (() => number) | undefined;
   canAssign: (roleId: string) => boolean;
   log: Logger;
 }
 
 const RESTORE_REASON = "restoring roles and nickname from before the member left";
+const FIRST_JOIN_REASON = "assigning first-time joiner role and nickname";
 
 export function formatWelcome(userId: string): string {
   return `Welcome <@${userId}> to little st james`;
+}
+
+export function pickLeastUsedNickname(
+  candidates: readonly string[],
+  existingNicknames: Iterable<string | null>,
+  random: () => number = Math.random,
+): string | undefined {
+  if (candidates.length === 0) return undefined;
+  const counts = new Map<string, number>();
+  for (const candidate of candidates) {
+    counts.set(candidate.toLowerCase(), 0);
+  }
+  for (const nick of existingNicknames) {
+    if (nick === null) continue;
+    const key = nick.toLowerCase();
+    const count = counts.get(key);
+    if (count !== undefined) counts.set(key, count + 1);
+  }
+  let min = Infinity;
+  let least: string[] = [];
+  for (const candidate of candidates) {
+    const count = counts.get(candidate.toLowerCase()) ?? 0;
+    if (count < min) {
+      min = count;
+      least = [candidate];
+    } else if (count === min) {
+      least.push(candidate);
+    }
+  }
+  const index = Math.min(Math.floor(random() * least.length), least.length - 1);
+  return least[index];
 }
 
 export function isNewJoin(
@@ -113,9 +149,13 @@ export function roleAssigner(guild: Guild): (roleId: string) => boolean {
 
 export class Membership {
   readonly #ledger: MemberLedger;
-  readonly #welcome: ChannelResolver;
-  readonly #welcomeLabel: string;
+  readonly #welcome: ChannelResolver | undefined;
+  readonly #welcomeLabel: string | undefined;
   readonly #joinRoleId: string | undefined;
+  readonly #firstJoinRoleId: string | undefined;
+  readonly #firstJoinNicknames: readonly string[];
+  readonly #listNicknames: (() => Iterable<string | null>) | undefined;
+  readonly #random: () => number;
   readonly #canAssign: (roleId: string) => boolean;
   readonly #log: Logger;
   #tail: Promise<void> = Promise.resolve();
@@ -125,33 +165,41 @@ export class Membership {
     this.#welcome = deps.welcome;
     this.#welcomeLabel = deps.welcomeLabel;
     this.#joinRoleId = deps.joinRoleId;
+    this.#firstJoinRoleId = deps.firstJoinRoleId;
+    this.#firstJoinNicknames = deps.firstJoinNicknames ?? [];
+    this.#listNicknames = deps.listNicknames;
+    this.#random = deps.random ?? Math.random;
     this.#canAssign = deps.canAssign;
     this.#log = deps.log;
   }
 
   async verify(guild: Guild): Promise<void> {
     await guild.members.fetchMe();
-    if (this.#joinRoleId !== undefined && !this.#canAssign(this.#joinRoleId)) {
-      this.#log.warn(
-        `cannot assign join role ${this.#joinRoleId}: it must exist, not be managed, and sit below the bot's highest role, and the bot needs Manage Roles`,
-      );
+    for (const roleId of new Set([this.#joinRoleId, this.#firstJoinRoleId])) {
+      if (roleId !== undefined && !this.#canAssign(roleId)) {
+        this.#log.warn(
+          `cannot assign join role ${roleId}: it must exist, not be managed, and sit below the bot's highest role, and the bot needs Manage Roles`,
+        );
+      }
     }
     if (guild.members.me?.permissions.has(PermissionFlagsBits.ManageNicknames) !== true) {
-      this.#log.warn("missing Manage Nicknames; nicknames will not be restored");
+      this.#log.warn("missing Manage Nicknames; nicknames will not be set or restored");
     }
-    if (
-      guild.systemChannelId !== null &&
-      !guild.systemChannelFlags.has(GuildSystemChannelFlags.SuppressJoinNotifications)
-    ) {
-      this.#log.warn(
-        "Discord's own join messages are still on; turn off Server Settings > Engagement > Send a random welcome message",
-      );
-    }
-    const channel = await this.#welcome.resolve();
-    if (channel === undefined) {
-      this.#log.warn(
-        `text channel ${this.#welcomeLabel} not found; welcome messages will not be sent`,
-      );
+    if (this.#welcome !== undefined) {
+      if (
+        guild.systemChannelId !== null &&
+        !guild.systemChannelFlags.has(GuildSystemChannelFlags.SuppressJoinNotifications)
+      ) {
+        this.#log.warn(
+          "Discord's own join messages are still on; turn off Server Settings > Engagement > Send a random welcome message",
+        );
+      }
+      const channel = await this.#welcome.resolve();
+      if (channel === undefined) {
+        this.#log.warn(
+          `text channel ${this.#welcomeLabel ?? "welcome"} not found; welcome messages will not be sent`,
+        );
+      }
     }
   }
 
@@ -207,8 +255,14 @@ export class Membership {
 
   async #admit(member: MemberHandle): Promise<void> {
     const saved = this.#ledger.getMember(member.id);
+    const isFirstJoin = saved === undefined;
+    const baseRoleIds = saved?.roleIds ?? [];
+    const wantedSavedRoles =
+      isFirstJoin && this.#firstJoinRoleId !== undefined
+        ? [...baseRoleIds, this.#firstJoinRoleId]
+        : baseRoleIds;
     const { grant, skipped } = rolesToGrant(
-      saved?.roleIds ?? [],
+      wantedSavedRoles,
       this.#joinRoleId,
       member.roleIds,
       this.#canAssign,
@@ -217,9 +271,10 @@ export class Membership {
       this.#log.warn(`cannot assign roles ${skipped.join(", ")} to ${member.id}`);
     }
     const roleIds = [...member.roleIds];
+    const reason = isFirstJoin ? FIRST_JOIN_REASON : RESTORE_REASON;
     for (const roleId of grant) {
       try {
-        await member.addRole(roleId, RESTORE_REASON);
+        await member.addRole(roleId, reason);
         roleIds.push(roleId);
       } catch (error: unknown) {
         this.#log.error(`failed to assign role ${roleId} to ${member.id}`, error);
@@ -227,27 +282,36 @@ export class Membership {
     }
 
     let nickname = member.nickname;
-    if (saved?.nickname !== undefined && nickname === null) {
+    const targetNickname =
+      saved?.nickname ??
+      (isFirstJoin && this.#firstJoinNicknames.length > 0 && this.#listNicknames !== undefined
+        ? pickLeastUsedNickname(this.#firstJoinNicknames, this.#listNicknames(), this.#random)
+        : undefined);
+    if (targetNickname !== undefined && nickname === null) {
       if (member.canSetNickname) {
         try {
-          await member.setNickname(saved.nickname, RESTORE_REASON);
-          nickname = saved.nickname;
+          await member.setNickname(targetNickname, reason);
+          nickname = targetNickname;
         } catch (error: unknown) {
-          this.#log.error(`failed to restore nickname for ${member.id}`, error);
+          this.#log.error(`failed to set nickname for ${member.id}`, error);
         }
       } else {
-        this.#log.warn(`cannot restore nickname for ${member.id}`);
+        this.#log.warn(`cannot set nickname for ${member.id}`);
       }
     }
 
     this.#save(member, roleIds, nickname);
 
-    const sent = await sendToChannel(this.#welcome, {
-      content: formatWelcome(member.id),
-      allowedMentions: { users: [member.id] },
-    });
-    if (!sent) {
-      this.#log.warn(`cannot welcome ${member.id}: text channel ${this.#welcomeLabel} not found`);
+    if (this.#welcome !== undefined) {
+      const sent = await sendToChannel(this.#welcome, {
+        content: formatWelcome(member.id),
+        allowedMentions: { users: [member.id] },
+      });
+      if (!sent) {
+        this.#log.warn(
+          `cannot welcome ${member.id}: text channel ${this.#welcomeLabel ?? "welcome"} not found`,
+        );
+      }
     }
   }
 }

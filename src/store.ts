@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS members (
   nickname TEXT,
   joined_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS guild_members (
+  guild_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  role_ids TEXT NOT NULL,
+  nickname TEXT,
+  joined_at INTEGER,
+  PRIMARY KEY (guild_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -295,6 +303,53 @@ export class Store implements AnnouncementLedger, MemberLedger {
            joined_at = excluded.joined_at`,
       )
       .run(userId, JSON.stringify(value.roleIds), value.nickname ?? null, value.joinedAt ?? null);
+  }
+
+  getGuildMember(guildId: string, userId: string): SavedMember | undefined {
+    const row = this.#db
+      .prepare(
+        "SELECT role_ids, nickname, joined_at FROM guild_members WHERE guild_id = ? AND user_id = ?",
+      )
+      .get(guildId, userId) as
+      { role_ids: string; nickname: string | null; joined_at: number | null } | undefined;
+    if (row === undefined) return undefined;
+    return {
+      roleIds: JSON.parse(row.role_ids) as string[],
+      nickname: row.nickname ?? undefined,
+      joinedAt: row.joined_at ?? undefined,
+    };
+  }
+
+  saveGuildMember(guildId: string, userId: string, value: SavedMember): void {
+    this.#db
+      .prepare(
+        `INSERT INTO guild_members (guild_id, user_id, role_ids, nickname, joined_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (guild_id, user_id) DO UPDATE SET
+           role_ids = excluded.role_ids,
+           nickname = excluded.nickname,
+           joined_at = excluded.joined_at`,
+      )
+      .run(
+        guildId,
+        userId,
+        JSON.stringify(value.roleIds),
+        value.nickname ?? null,
+        value.joinedAt ?? null,
+      );
+  }
+
+  guildLedger(guildId: string): MemberLedger {
+    return {
+      getMember: (userId) => this.getGuildMember(guildId, userId),
+      saveMember: (userId, value) => {
+        this.saveGuildMember(guildId, userId, value);
+      },
+      getValue: (key) => this.getValue(`guild:${guildId}:${key}`),
+      setValue: (key, value) => {
+        this.setValue(`guild:${guildId}:${key}`, value);
+      },
+    };
   }
 
   getValue(key: string): string | undefined {
