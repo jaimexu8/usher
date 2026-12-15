@@ -17,7 +17,7 @@ export function loadDefaultTitles(path: string = DEFAULT_TITLES_PATH): Milestone
       item === null ||
       typeof (item as Record<string, unknown>).level !== "number" ||
       !Number.isInteger((item as Record<string, unknown>).level) ||
-      ((item as Record<string, unknown>).level as number) < 1 ||
+      ((item as Record<string, unknown>).level as number) < 0 ||
       typeof (item as Record<string, unknown>).title !== "string" ||
       ((item as Record<string, unknown>).title as string).trim() === ""
     ) {

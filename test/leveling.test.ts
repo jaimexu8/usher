@@ -455,6 +455,33 @@ describe("all-time leaderboard formatting", () => {
     );
   });
 
+  it("supports a level 0 title covering levels 0-9 without an extra below-threshold section", () => {
+    const store = makeStore();
+    store.setTitle(LEVELING_CONFIG.guildId, 0, "Newcomer");
+    store.setTitle(LEVELING_CONFIG.guildId, 10, "Regular");
+    assert.equal(store.getTitleForLevel(LEVELING_CONFIG.guildId, 0)?.title, "Newcomer");
+    assert.equal(store.getTitleForLevel(LEVELING_CONFIG.guildId, 9)?.title, "Newcomer");
+    assert.equal(store.getTitleForLevel(LEVELING_CONFIG.guildId, 10)?.title, "Regular");
+
+    const pages = formatAllTimeLeaderboard(
+      [
+        { rank: 1, userId: "111", level: 12, xp: 2_500 },
+        { rank: 2, userId: "222", level: 3, xp: 300 },
+      ],
+      store.listTitles(LEVELING_CONFIG.guildId),
+    );
+    assert.equal(pages.length, 1);
+    assert.equal(
+      pages[0],
+      [
+        "**Regular (Level 10+)**",
+        "`1` <@111> · `Level 12` · `2,500 XP`",
+        "**Newcomer (Level 0-9)**",
+        "`2` <@222> · `Level 3` · `300 XP`",
+      ].join("\n"),
+    );
+  });
+
   it("paginates cleanly without orphaned populated title lines", () => {
     const entries = Array.from({ length: 12 }, (_, i) => ({
       rank: i + 1,

@@ -182,7 +182,7 @@ export function levelingCommandDefinitions(): RESTPostAPIChatInputApplicationCom
               .setName("level")
               .setDescription("Level threshold")
               .setRequired(true)
-              .setMinValue(1)
+              .setMinValue(0)
               .setMaxValue(1000),
           )
           .addStringOption((o) =>
@@ -198,7 +198,7 @@ export function levelingCommandDefinitions(): RESTPostAPIChatInputApplicationCom
               .setName("level")
               .setDescription("Level threshold")
               .setRequired(true)
-              .setMinValue(1)
+              .setMinValue(0)
               .setMaxValue(1000),
           ),
       )
