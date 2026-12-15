@@ -419,13 +419,13 @@ describe("PNG renderers", () => {
 });
 
 describe("all-time leaderboard formatting", () => {
-  it("groups users under all milestone title headers without extra blank lines and excludes 0 XP", () => {
+  it("uses bold titles, single newlines, skips None on empty tiers, tags users, and uses backtick ranks", () => {
     const pages = formatAllTimeLeaderboard(
       [
-        { rank: 1, displayName: "Alice", level: 25, xp: 10_000 },
-        { rank: 2, displayName: "Bob", level: 12, xp: 2_500 },
-        { rank: 3, displayName: "Charlie", level: 4, xp: 500 },
-        { rank: 4, displayName: "Ghost", level: 0, xp: 0 },
+        { rank: 1, userId: "111", level: 25, xp: 10_000 },
+        { rank: 2, userId: "222", level: 12, xp: 2_500 },
+        { rank: 3, userId: "333", level: 4, xp: 500 },
+        { rank: 4, userId: "444", level: 0, xp: 0 },
       ],
       [
         { level: 10, title: "Tier 10" },
@@ -438,20 +438,27 @@ describe("all-time leaderboard formatting", () => {
     const body = pages[0];
     assert.ok(body !== undefined);
     assert.equal(body.includes("\n\n"), false);
-    assert.equal(body.includes("Ghost"), false);
-    assert.ok(body.includes("### Tier 30 (Level 30+)\n*None*"));
-    assert.ok(body.includes("### Tier 20 (Level 20-29)\n**#1** Alice"));
-    assert.ok(body.includes("### Tier 10 (Level 10-19)\n**#2** Bob"));
-    assert.ok(body.includes("### Level 0-9\n**#3** Charlie"));
-    assert.ok(body.indexOf("Tier 30") < body.indexOf("Tier 20"));
-    assert.ok(body.indexOf("Tier 20") < body.indexOf("Tier 10"));
-    assert.ok(body.indexOf("Tier 10") < body.indexOf("Level 0-9"));
+    assert.equal(body.includes("###"), false);
+    assert.equal(body.includes("None"), false);
+    assert.equal(body.includes("<@444>"), false);
+    assert.equal(
+      body,
+      [
+        "**Tier 30 (Level 30+)**",
+        "**Tier 20 (Level 20-29)**",
+        "`1` <@111> — **Level 25** (10,000 XP)",
+        "**Tier 10 (Level 10-19)**",
+        "`2` <@222> — **Level 12** (2,500 XP)",
+        "**Level 0-9**",
+        "`3` <@333> — **Level 4** (500 XP)",
+      ].join("\n"),
+    );
   });
 
-  it("paginates cleanly without orphaned section headers", () => {
+  it("paginates cleanly without orphaned populated title lines", () => {
     const entries = Array.from({ length: 12 }, (_, i) => ({
       rank: i + 1,
-      displayName: `Member_${i + 1}`,
+      userId: String(1000 + i),
       level: i < 6 ? 20 : 10,
       xp: 2_000 - i,
     }));
@@ -467,7 +474,7 @@ describe("all-time leaderboard formatting", () => {
     for (const page of pages) {
       const lines = page.split("\n");
       assert.ok(lines.length <= 8);
-      assert.equal(lines.at(-1)?.startsWith("### "), false);
+      assert.equal(lines.at(-1)?.startsWith("**Tier"), false);
     }
   });
 });

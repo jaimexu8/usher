@@ -33,7 +33,7 @@ import type { LevelingStore, MilestoneTitle } from "./store.ts";
 
 export interface AllTimeLeaderboardEntry {
   readonly rank: number;
-  readonly displayName: string;
+  readonly userId: string;
   readonly level: number;
   readonly xp: number;
 }
@@ -61,7 +61,7 @@ export function formatAllTimeLeaderboard(
   }
 
   const formatEntry = (entry: AllTimeLeaderboardEntry): string =>
-    `**#${entry.rank}** ${escapeMarkdown(entry.displayName)} — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`;
+    `\`${entry.rank}\` <@${entry.userId}> — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`;
 
   const sortedTitles = [...titles].sort((a, b) => a.level - b.level);
   const sections: Section[] = [];
@@ -82,8 +82,8 @@ export function formatAllTimeLeaderboard(
         (entry) => entry.level >= current.level && (next === undefined || entry.level < next.level),
       );
       sections.push({
-        header: `### ${escapeMarkdown(current.title)} (${rangeLabel})`,
-        lines: members.length === 0 ? ["*None*"] : members.map(formatEntry),
+        header: `**${escapeMarkdown(current.title)} (${rangeLabel})**`,
+        lines: members.map(formatEntry),
       });
     }
 
@@ -92,7 +92,7 @@ export function formatAllTimeLeaderboard(
       const below = activeEntries.filter((entry) => entry.level < lowestTitle.level);
       if (below.length > 0) {
         sections.push({
-          header: `### Level 0-${lowestTitle.level - 1}`,
+          header: `**Level 0-${lowestTitle.level - 1}**`,
           lines: below.map(formatEntry),
         });
       }
@@ -127,12 +127,11 @@ export function formatAllTimeLeaderboard(
 
   for (const section of sections) {
     const firstLine = section.lines[0];
-    if (firstLine === undefined) continue;
-    const opening = section.header === undefined ? [firstLine] : [section.header, firstLine];
-    if (currentLines.length > 0 && !canFit(opening)) {
-      flush();
-    }
     if (section.header !== undefined) {
+      const opening = firstLine === undefined ? [section.header] : [section.header, firstLine];
+      if (currentLines.length > 0 && !canFit(opening)) {
+        flush();
+      }
       appendLine(section.header);
     }
     for (const line of section.lines) {
@@ -386,19 +385,17 @@ export class LevelingCommands {
         .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
         .slice(0, 10);
       const lines = top.map((entry, index) => {
-        const member = this.#guild.members.cache.get(entry.userId);
-        const displayName = member?.displayName ?? entry.userId;
         const user = this.#store.getUser(this.#config.guildId, entry.userId);
         const level = user?.level ?? 0;
         const title = this.#store.getTitleForLevel(this.#config.guildId, level)?.title;
         const titleSuffix = title === undefined ? "" : ` · ${escapeMarkdown(title)}`;
-        return `**#${index + 1}** ${escapeMarkdown(displayName)} — **+${entry.xp.toLocaleString("en-US")} XP** (Lvl ${level}${titleSuffix})`;
+        return `\`${index + 1}\` <@${entry.userId}> — **+${entry.xp.toLocaleString("en-US")} XP** (Lvl ${level}${titleSuffix})`;
       });
       const embed = new EmbedBuilder()
         .setColor(0x161922)
         .setTitle(`Weekly Leaderboard (${formatWeekRange(weekKey)})`)
         .setDescription(lines.length === 0 ? "No XP recorded this week yet." : lines.join("\n"));
-      await interaction.editReply({ embeds: [embed] });
+      await interaction.editReply({ embeds: [embed], allowedMentions: { parse: [] } });
       return;
     }
 
@@ -408,7 +405,7 @@ export class LevelingCommands {
     const titles = this.#store.listTitles(this.#config.guildId);
     const entries: AllTimeLeaderboardEntry[] = activeMembers.map((entry, index) => ({
       rank: index + 1,
-      displayName: this.#guild.members.cache.get(entry.userId)?.displayName ?? entry.userId,
+      userId: entry.userId,
       level: entry.level,
       xp: entry.xp,
     }));
@@ -418,13 +415,13 @@ export class LevelingCommands {
     const renderPage = (pageIndex: number, disabled = false) => {
       const embed = new EmbedBuilder()
         .setColor(0x161922)
-        .setTitle(`${this.#guild.name} Leaderboard`)
+        .setTitle("Leaderboard")
         .setDescription(pages[pageIndex] ?? "No XP recorded yet.");
       if (pages.length > 1) {
         embed.setFooter({ text: `Page ${pageIndex + 1} of ${pages.length}` });
       }
       if (pages.length <= 1) {
-        return { embeds: [embed], components: [] };
+        return { embeds: [embed], components: [], allowedMentions: { parse: [] } };
       }
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -438,7 +435,7 @@ export class LevelingCommands {
           .setStyle(ButtonStyle.Secondary)
           .setDisabled(disabled || pageIndex >= pages.length - 1),
       );
-      return { embeds: [embed], components: [row] };
+      return { embeds: [embed], components: [row], allowedMentions: { parse: [] } };
     };
 
     const reply = await interaction.editReply(renderPage(page));
