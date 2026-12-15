@@ -28,7 +28,7 @@ import {
   type MilestoneAnnouncement,
 } from "../src/leveling/engine.ts";
 import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
-import { eligibleVoiceUserIds } from "../src/leveling/service.ts";
+import { LevelingService, eligibleVoiceUserIds } from "../src/leveling/service.ts";
 import { LevelingStore } from "../src/leveling/store.ts";
 import { VoiceAnchor } from "../src/leveling/voice-anchor.ts";
 import type { Logger } from "../src/log.ts";
@@ -276,7 +276,7 @@ describe("LevelingEngine", () => {
     assert.equal(levelUps[0]?.level, 1);
     assert.equal(milestones.length, 0);
 
-    // Push past level 2 (255 XP total) via voice -> milestone with undefined sourceChannelId
+    // Push past level 2 (255 XP total) via voice -> milestone announcement
     for (let i = 0; i < 14; i++) {
       engine.tickVoice(
         [
@@ -293,7 +293,6 @@ describe("LevelingEngine", () => {
     const firstMilestone = milestones[0];
     assert.ok(firstMilestone !== undefined);
     assert.equal(firstMilestone.milestone.title, "Regular");
-    assert.equal(firstMilestone.sourceChannelId, undefined);
   });
 
   it("credits message author once per (message, reactor, emoji) and ignores self-reactions", () => {
@@ -668,5 +667,57 @@ describe("VoiceAnchor", () => {
 
     anchor.stop();
     assert.equal(destroyCalls, 1);
+  });
+});
+
+describe("LevelingService announcements", () => {
+  it("routes level-ups and milestones to fixed channels without pinging users", async () => {
+    const sent: {
+      channelId: string;
+      payload: { content: string; allowedMentions: { parse: string[] } };
+    }[] = [];
+    const fakeGuild = {
+      id: LEVELING_CONFIG.guildId,
+      channels: {
+        fetch: (channelId: string) =>
+          Promise.resolve({
+            isSendable: () => true,
+            send: (payload: { content: string; allowedMentions: { parse: string[] } }) => {
+              sent.push({ channelId, payload });
+              return Promise.resolve();
+            },
+          }),
+      },
+    };
+    const service = new LevelingService({
+      client: new EventEmitter() as unknown as Client<true>,
+      guild: fakeGuild as unknown as Guild,
+      store: makeStore(),
+      log: silentLog,
+    });
+
+    await service.announceLevelUp({ userId: "123", level: 5 });
+    await service.announceMilestone({
+      userId: "123",
+      level: 10,
+      milestone: { level: 10, title: "Milestone 10" },
+    });
+
+    assert.deepEqual(sent, [
+      {
+        channelId: "783199093232762882",
+        payload: {
+          content: "<@123> reached **Level 5**!",
+          allowedMentions: { parse: [] },
+        },
+      },
+      {
+        channelId: "434136230406651905",
+        payload: {
+          content: "<@123> reached **Level 10** and unlocked the title **Milestone 10**!",
+          allowedMentions: { parse: [] },
+        },
+      },
+    ]);
   });
 });

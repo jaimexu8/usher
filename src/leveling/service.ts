@@ -2,7 +2,6 @@ import {
   AttachmentBuilder,
   ChannelType,
   Events,
-  PermissionFlagsBits,
   type Client,
   type Guild,
   type Message,
@@ -82,8 +81,8 @@ export class LevelingService {
     this.#engine = new LevelingEngine({
       store: this.#store,
       config: this.#config,
-      announceLevelUp: (announcement) => this.#announceLevelUp(announcement),
-      announceMilestone: (announcement) => this.#announceMilestone(announcement),
+      announceLevelUp: (announcement) => this.announceLevelUp(announcement),
+      announceMilestone: (announcement) => this.announceMilestone(announcement),
       log: this.#log,
     });
     this.#commands = new LevelingCommands({
@@ -295,7 +294,7 @@ export class LevelingService {
     });
   }
 
-  async #announceLevelUp(announcement: LevelUpAnnouncement): Promise<void> {
+  async announceLevelUp(announcement: LevelUpAnnouncement): Promise<void> {
     const channel = await this.#guild.channels.fetch(this.#config.levelUpChannelId);
     if (channel?.isSendable() !== true) {
       this.#log.warn(`cannot send level up to channel ${this.#config.levelUpChannelId}`);
@@ -303,41 +302,21 @@ export class LevelingService {
     }
     await channel.send({
       content: `<@${announcement.userId}> reached **Level ${announcement.level}**!`,
-      allowedMentions: { users: [announcement.userId] },
+      allowedMentions: { parse: [] },
     });
   }
 
-  async #announceMilestone(announcement: MilestoneAnnouncement): Promise<void> {
-    const targetChannelId = await this.#resolveMilestoneChannelId(announcement.sourceChannelId);
-    const channel = await this.#guild.channels.fetch(targetChannelId);
+  async announceMilestone(announcement: MilestoneAnnouncement): Promise<void> {
+    const channel = await this.#guild.channels.fetch(this.#config.milestoneChannelId);
     if (channel?.isSendable() !== true) {
-      this.#log.warn(`cannot send milestone announcement to channel ${targetChannelId}`);
+      this.#log.warn(
+        `cannot send milestone announcement to channel ${this.#config.milestoneChannelId}`,
+      );
       return;
     }
     await channel.send({
       content: `<@${announcement.userId}> reached **Level ${announcement.level}** and unlocked the title **${announcement.milestone.title}**!`,
-      allowedMentions: { users: [announcement.userId] },
+      allowedMentions: { parse: [] },
     });
-  }
-
-  async #resolveMilestoneChannelId(sourceChannelId: string | undefined): Promise<string> {
-    if (sourceChannelId === undefined) return this.#config.announcementChannelId;
-    try {
-      const channel = await this.#guild.channels.fetch(sourceChannelId);
-      const me = this.#guild.members.me;
-      if (channel === null || !channel.isSendable() || me === null) {
-        return this.#config.announcementChannelId;
-      }
-      const perms = channel.permissionsFor(me);
-      if (
-        perms.has(PermissionFlagsBits.ViewChannel) &&
-        perms.has(PermissionFlagsBits.SendMessages)
-      ) {
-        return sourceChannelId;
-      }
-    } catch {
-      return this.#config.announcementChannelId;
-    }
-    return this.#config.announcementChannelId;
   }
 }

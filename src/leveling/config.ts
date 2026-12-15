@@ -7,7 +7,7 @@ export interface LevelCurve {
 export interface LevelingConfig {
   readonly guildId: string;
   readonly levelUpChannelId: string;
-  readonly announcementChannelId: string;
+  readonly milestoneChannelId: string;
   readonly dailyRecapChannelId: string;
   readonly weeklyRecapChannelId: string;
   readonly anchorVoiceChannelId: string;
@@ -30,8 +30,8 @@ export interface LevelingConfig {
 
 export const LEVELING_CONFIG: LevelingConfig = {
   guildId: "401520007227506698",
-  levelUpChannelId: "454356608206635009",
-  announcementChannelId: "783199093232762882",
+  levelUpChannelId: "783199093232762882",
+  milestoneChannelId: "434136230406651905",
   dailyRecapChannelId: "783199093232762882",
   weeklyRecapChannelId: "434136230406651905",
   anchorVoiceChannelId: "1108254377564704868",

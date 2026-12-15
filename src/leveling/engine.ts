@@ -43,7 +43,6 @@ export interface MilestoneAnnouncement {
   readonly userId: string;
   readonly level: number;
   readonly milestone: MilestoneTitle;
-  readonly sourceChannelId: string | undefined;
 }
 
 export interface LevelingEngineDeps {
@@ -102,7 +101,7 @@ export class LevelingEngine {
       timestampMs: event.timestampMs,
       curve: this.#config.curve,
     });
-    this.#dispatchAnnouncement(event.userId, result, event.channelId);
+    this.#dispatchAnnouncement(event.userId, result);
     return result;
   }
 
@@ -129,7 +128,7 @@ export class LevelingEngine {
       timestampMs: event.timestampMs,
       curve: this.#config.curve,
     });
-    this.#dispatchAnnouncement(event.authorId, result, event.channelId);
+    this.#dispatchAnnouncement(event.authorId, result);
     return result;
   }
 
@@ -161,23 +160,18 @@ export class LevelingEngine {
           isDuoVoice: isDuo,
           curve: this.#config.curve,
         });
-        this.#dispatchAnnouncement(userId, result, undefined);
+        this.#dispatchAnnouncement(userId, result);
       }
     }
   }
 
-  #dispatchAnnouncement(
-    userId: string,
-    result: AwardXpResult,
-    sourceChannelId: string | undefined,
-  ): void {
+  #dispatchAnnouncement(userId: string, result: AwardXpResult): void {
     if (!result.leveledUp) return;
     if (result.unlockedMilestone !== undefined) {
       void this.#announceMilestone({
         userId,
         level: result.newLevel,
         milestone: result.unlockedMilestone,
-        sourceChannelId,
       }).catch((error: unknown) => {
         this.#log.error(`failed to announce milestone for ${userId}`, error);
       });
