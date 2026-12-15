@@ -21,7 +21,9 @@ services:
     ports:
       # Host-only alert API for trapaholics backup scripts (Bearer ALERT_TOKEN).
       - "127.0.0.1:1790:1790"
-    networks: [mc]
+    networks:
+      mc:
+        ipv4_address: 172.28.10.12
 
 networks:
   mc:
