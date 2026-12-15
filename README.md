@@ -25,11 +25,50 @@ Discord bot for monitoring and managing a Minecraft server over the Minecraft Se
 | `/mc say <message>`          | Broadcast a message in game                                          | Manage Server |
 | `/mc health`                 | Check TPS, top entities, and generate Spark health + profiler links  | Manage Server |
 
+## Leveling System (Guild `401520007227506698`)
+
+An isolated XP and leveling system runs only in guild `401520007227506698` (not registered or active in `DISCORD_GUILD_ID`).
+
+### XP Rules & Level Curve
+
+- **Text messages**: `15 XP` with a `30s` per-user cooldown (all text channels included, bots ignored).
+- **Links & media** (attachments or URLs): `30 XP` with an independent `60s` per-user cooldown (falls back to regular text XP if the media cooldown is active and text cooldown is ready).
+- **Reactions received**: `5 XP` to the message author (live reactions ignore bots, self-reactions, and duplicate toggles).
+- **Voice channels**: Outside the server AFK channel, when at least 2 eligible users (non-bot, not self-muted, not self-deafened) are in the call, each eligible user earns `eligibleCount - 1` XP per minute (no cap).
+- **Level curve**: `round(0.5 * L^2 + 20 * L + 100)` XP to advance from level `L` to `L + 1`.
+- **Notifications**:
+  - Regular level-ups are announced in channel `454356608206635009`.
+  - Reaching a milestone title threshold posts only the milestone message in the text channel where it occurred, falling back to `783199093232762882` for voice XP or non-sendable channels.
+- **Weekly Top 5 graphic**: Posted every Sunday at 12:00 PM `America/New_York` in channel `783199093232762882`.
+
+### Leveling Slash Commands
+
+| Command                         | Description                                                                                      | Access        |
+| ------------------------------- | ------------------------------------------------------------------------------------------------ | ------------- |
+| `/rank [user]`                  | Render a dark PNG rank card with level, milestone title, progress bar, weekly XP, and voice time | Everyone      |
+| `/leaderboard [period]`         | All-time (grouped under all milestone title headers) or This week (top 10)                       | Everyone      |
+| `/title list`                   | List all configured milestone levels and titles                                                  | Manage Server |
+| `/title set <level> <name>`     | Set or rename the milestone title unlocked at `level` (updates SQLite immediately)               | Manage Server |
+| `/title remove <level>`         | Remove the milestone title at `level`                                                            | Manage Server |
+| `/weekly-recap [period] [post]` | Preview (`post: false`) or publicly post (`post: true`) the weekly top 5 graphic                 | Manage Server |
+
+### Titles & Historical Backfill
+
+Default milestone titles are tracked in `src/leveling/titles.json` (every 10 levels from 10 to 100) and seeded into SQLite (`leveling_titles`) on startup with `INSERT OR IGNORE`. Changes made with `/title set` or `/title remove` take effect immediately in SQLite; mirror final names in `src/leveling/titles.json` to keep the repo in sync.
+
+To scan historical messages/reactions, inspect curve distributions, or apply starting XP and levels silently:
+
+```bash
+npm run leveling:backfill -- --scan --analyze
+npm run leveling:backfill -- --analyze --curve 0.5,20,100
+npm run leveling:backfill -- --apply
+```
+
 ## Setup
 
 ### Discord Bot Permissions
 
-Create an application in the Discord Developer Portal and turn on the **Server Members** privileged intent (Bot > Privileged Gateway Intents). The bot uses the `Guilds` and `GuildMembers` intents. Grant the bot:
+Create an application in the Discord Developer Portal and turn on the **Server Members** and **Message Content** privileged intents (Bot > Privileged Gateway Intents). The bot uses `Guilds`, `GuildMembers`, `GuildMessages`, `MessageContent`, `GuildMessageReactions`, and `GuildVoiceStates`. Grant the bot:
 
 - **View Channel** on all configured channels
 - **Send Messages** & **Embed Links** in the status channel
@@ -139,6 +178,16 @@ src/
     members.ts          Join role, role/nickname restore, and #welcome messages
     player-log.ts       #player-log join/leave/death feed, throttling, and channel resolver
     status.ts           Live status embed renderer and message manager
+  leveling/
+    backfill.ts         Resumable historical message/reaction backfill and curve analyzer CLI
+    commands.ts         Leveling slash commands (/rank, /leaderboard, /title, /weekly-recap)
+    config.ts           XP rules, quadratic level curve, and weekly schedule helpers
+    engine.ts           Core XP cooldowns, reaction deduplication, voice ticks, and announcements
+    render.ts           Dark PNG renderers for /rank cards and weekly top 5 graphics
+    service.ts          Guild-scoped Discord event listeners, voice ticker, and weekly scheduler
+    store.ts            SQLite persistence for XP, weekly buckets, titles, and backfill state
+    titles-file.ts      Loader/validator for repo-tracked default milestone titles
+    titles.json         Repo-tracked default milestone titles (every 10 levels)
   mc/
     rpc.ts              JSON-RPC 2.0 WebSocket client with reconnect/backoff
     server.ts           Minecraft server state sync and event emitter

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { replayBackfillMessages } from "../src/leveling/backfill.ts";
+import { formatAllTimeLeaderboard } from "../src/leveling/commands.ts";
 import {
   LEVELING_CONFIG,
   formatWeekRange,
@@ -376,5 +377,47 @@ describe("PNG renderers", () => {
     });
     assert.ok(png.length > 1000);
     assert.deepEqual(png.subarray(0, 8), PNG_SIG);
+  });
+});
+
+describe("all-time leaderboard formatting", () => {
+  it("groups users under all milestone title headers in descending order", () => {
+    const chunks = formatAllTimeLeaderboard(
+      [
+        { rank: 1, displayName: "Alice", level: 25, xp: 10_000 },
+        { rank: 2, displayName: "Bob", level: 12, xp: 2_500 },
+        { rank: 3, displayName: "Charlie", level: 4, xp: 500 },
+      ],
+      [
+        { level: 10, title: "Tier 10" },
+        { level: 20, title: "Tier 20" },
+        { level: 30, title: "Tier 30" },
+      ],
+    );
+
+    assert.equal(chunks.length, 1);
+    const body = chunks[0];
+    assert.ok(body !== undefined);
+    assert.ok(body.includes("### Tier 30 (Level 30+)\n*None*"));
+    assert.ok(body.includes("### Tier 20 (Level 20-29)\n**#1** Alice"));
+    assert.ok(body.includes("### Tier 10 (Level 10-19)\n**#2** Bob"));
+    assert.ok(body.includes("### Level 0-9\n**#3** Charlie"));
+    assert.ok(body.indexOf("Tier 30") < body.indexOf("Tier 20"));
+    assert.ok(body.indexOf("Tier 20") < body.indexOf("Tier 10"));
+    assert.ok(body.indexOf("Tier 10") < body.indexOf("Level 0-9"));
+  });
+
+  it("splits across multiple embeds when exceeding chunk length", () => {
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      rank: i + 1,
+      displayName: `Member_${i + 1}`,
+      level: 10,
+      xp: 2_000 - i,
+    }));
+    const chunks = formatAllTimeLeaderboard(entries, [{ level: 10, title: "Tier 10" }], 250);
+    assert.ok(chunks.length > 1);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 250);
+    }
   });
 });
