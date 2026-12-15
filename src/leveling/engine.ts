@@ -137,9 +137,18 @@ export class LevelingEngine {
     const weekKey = weekKeyForTimestamp(timestampMs, this.#config);
     const dayKey = dayKeyForTimestamp(timestampMs, this.#config.weeklyTimeZone);
     for (const channel of channels) {
-      const rate = voiceXpPerMinute(channel.eligibleUserIds.length);
+      const eligibleCount = channel.eligibleUserIds.length;
+      const rate = voiceXpPerMinute(eligibleCount);
       if (rate <= 0) continue;
+      const isDuo = eligibleCount === 2;
       for (const userId of channel.eligibleUserIds) {
+        if (
+          isDuo &&
+          this.#store.getDuoVoiceMinutes(this.#config.guildId, dayKey, userId) >=
+            this.#config.duoVoiceDailyCapMinutes
+        ) {
+          continue;
+        }
         const result = this.#store.awardXp({
           guildId: this.#config.guildId,
           userId,
@@ -149,6 +158,7 @@ export class LevelingEngine {
           dayKey,
           timestampMs,
           countDelta: 1,
+          isDuoVoice: isDuo,
           curve: this.#config.curve,
         });
         this.#dispatchAnnouncement(userId, result, undefined);

@@ -8,15 +8,20 @@ export interface LevelingConfig {
   readonly guildId: string;
   readonly levelUpChannelId: string;
   readonly announcementChannelId: string;
+  readonly dailyRecapChannelId: string;
   readonly weeklyRecapChannelId: string;
+  readonly anchorVoiceChannelId: string;
   readonly textXp: number;
   readonly textCooldownMs: number;
   readonly mediaXp: number;
   readonly mediaCooldownMs: number;
   readonly reactionXp: number;
   readonly voiceMinEligibleUsers: number;
+  readonly duoVoiceDailyCapMinutes: number;
   readonly voiceTickMs: number;
   readonly weeklyTimeZone: string;
+  readonly dailyPostHour: number;
+  readonly dailyPostMinute: number;
   readonly weeklyPostDay: number;
   readonly weeklyPostHour: number;
   readonly weeklyTopCount: number;
@@ -27,15 +32,20 @@ export const LEVELING_CONFIG: LevelingConfig = {
   guildId: "401520007227506698",
   levelUpChannelId: "454356608206635009",
   announcementChannelId: "783199093232762882",
+  dailyRecapChannelId: "783199093232762882",
   weeklyRecapChannelId: "434136230406651905",
+  anchorVoiceChannelId: "1108254377564704868",
   textXp: 15,
   textCooldownMs: 30_000,
   mediaXp: 30,
   mediaCooldownMs: 60_000,
   reactionXp: 5,
   voiceMinEligibleUsers: 2,
+  duoVoiceDailyCapMinutes: 180,
   voiceTickMs: 60_000,
   weeklyTimeZone: "America/New_York",
+  dailyPostHour: 0,
+  dailyPostMinute: 30,
   weeklyPostDay: 0,
   weeklyPostHour: 12,
   weeklyTopCount: 5,
@@ -183,6 +193,10 @@ export function weekKeyForTimestamp(
 
 export function previousWeekKey(weekKey: string): string {
   return shiftIsoDate(weekKey, -7);
+}
+
+export function previousDayKey(dayKey: string): string {
+  return shiftIsoDate(dayKey, -1);
 }
 
 export function formatWeekRange(weekKey: string): string {

@@ -15,8 +15,11 @@ import type { Logger } from "../log.ts";
 import { LevelingCommands, levelingCommandDefinitions } from "./commands.ts";
 import {
   LEVELING_CONFIG,
+  dayKeyForTimestamp,
+  formatDayLabel,
   formatWeekRange,
   localDateParts,
+  previousDayKey,
   previousWeekKey,
   weekKeyForTimestamp,
   type LevelingConfig,
@@ -29,6 +32,7 @@ import {
 } from "./engine.ts";
 import type { LevelingStore } from "./store.ts";
 import { loadDefaultTitles } from "./titles-file.ts";
+import { VoiceAnchor } from "./voice-anchor.ts";
 
 const WEEKLY_CHECK_INTERVAL_MS = 60_000;
 
@@ -64,8 +68,9 @@ export class LevelingService {
   readonly #log: Logger;
   readonly #engine: LevelingEngine;
   readonly #commands: LevelingCommands;
+  readonly #voiceAnchor: VoiceAnchor;
   #voiceTimer: NodeJS.Timeout | undefined;
-  #weeklyTimer: NodeJS.Timeout | undefined;
+  #recapTimer: NodeJS.Timeout | undefined;
   #stopped = false;
 
   constructor(deps: LevelingServiceDeps) {
@@ -87,6 +92,12 @@ export class LevelingService {
       config: this.#config,
       postWeeklyGraphic: (weekKey) => this.postWeeklyGraphic(weekKey),
       log: this.#log.child("commands"),
+    });
+    this.#voiceAnchor = new VoiceAnchor({
+      client: this.#client,
+      guild: this.#guild,
+      channelId: this.#config.anchorVoiceChannelId,
+      log: this.#log.child("voice-anchor"),
     });
   }
 
@@ -119,23 +130,26 @@ export class LevelingService {
       });
     });
 
+    this.#voiceAnchor.start();
+
     this.#voiceTimer = setInterval(() => {
       if (this.#stopped) return;
       this.#tickVoice();
     }, this.#config.voiceTickMs);
 
-    this.#weeklyTimer = setInterval(() => {
+    this.#recapTimer = setInterval(() => {
       if (this.#stopped) return;
-      void this.#checkWeeklyPost().catch((error: unknown) => {
-        this.#log.error("weekly graphic check failed", error);
+      void this.#checkScheduledPosts().catch((error: unknown) => {
+        this.#log.error("scheduled recap check failed", error);
       });
     }, WEEKLY_CHECK_INTERVAL_MS);
   }
 
   stop(): void {
     this.#stopped = true;
+    this.#voiceAnchor.stop();
     clearInterval(this.#voiceTimer);
-    clearInterval(this.#weeklyTimer);
+    clearInterval(this.#recapTimer);
   }
 
   #onMessage(message: Message): void {
@@ -198,6 +212,49 @@ export class LevelingService {
     if (snapshots.length > 0) {
       this.#engine.tickVoice(snapshots, Date.now());
     }
+  }
+
+  async #checkScheduledPosts(): Promise<void> {
+    await this.#checkDailyPost();
+    await this.#checkWeeklyPost();
+  }
+
+  async #checkDailyPost(): Promise<void> {
+    const now = Date.now();
+    const local = localDateParts(now, this.#config.weeklyTimeZone);
+    const pastDailyTime =
+      local.hour > this.#config.dailyPostHour ||
+      (local.hour === this.#config.dailyPostHour && local.minute >= this.#config.dailyPostMinute);
+    if (!pastDailyTime) return;
+
+    const currentDayKey = dayKeyForTimestamp(now, this.#config.weeklyTimeZone);
+    const completedDayKey = previousDayKey(currentDayKey);
+    if (this.#store.hasPostedDaily(this.#config.guildId, completedDayKey)) return;
+
+    const top = this.#store
+      .getTopDaily(this.#config.guildId, completedDayKey, 100)
+      .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId));
+    if (top.length === 0) {
+      this.#store.markDailyPosted(this.#config.guildId, completedDayKey, now);
+      return;
+    }
+
+    await this.postDailyGraphic(completedDayKey);
+    this.#store.markDailyPosted(this.#config.guildId, completedDayKey, now);
+  }
+
+  async postDailyGraphic(dayKey: string): Promise<void> {
+    const channel = await this.#guild.channels.fetch(this.#config.dailyRecapChannelId);
+    if (channel?.isSendable() !== true) {
+      throw new Error(`cannot send daily graphic to channel ${this.#config.dailyRecapChannelId}`);
+    }
+    const png = await this.#commands.buildDailyGraphic(dayKey);
+    const attachment = new AttachmentBuilder(png, { name: `daily-top-${dayKey}.png` });
+    await channel.send({
+      content: `**Daily Top XP** (${formatDayLabel(dayKey)})`,
+      files: [attachment],
+      allowedMentions: { parse: [] },
+    });
   }
 
   async #checkWeeklyPost(): Promise<void> {

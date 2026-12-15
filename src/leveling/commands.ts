@@ -554,16 +554,7 @@ export class LevelingCommands {
     const now = Date.now();
     if (period === "daily") {
       const dayKey = dayKeyForTimestamp(now, this.#config.weeklyTimeZone);
-      const rows = this.#store
-        .getTopDaily(this.#config.guildId, dayKey, 100)
-        .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
-        .slice(0, this.#config.weeklyTopCount);
-      const png = await this.#buildRecapGraphic(rows, {
-        heading: "Daily Top XP",
-        xpLabel: "DAILY XP",
-        emptyMessage: "No XP recorded today.",
-        dateLabel: formatDayLabel(dayKey),
-      });
+      const png = await this.buildDailyGraphic(dayKey);
       await interaction.editReply({
         files: [new AttachmentBuilder(png, { name: `daily-${dayKey}.png` })],
       });
@@ -590,6 +581,19 @@ export class LevelingCommands {
     const png = await this.buildWeeklyGraphic(weekKey);
     await interaction.editReply({
       files: [new AttachmentBuilder(png, { name: `weekly-${weekKey}.png` })],
+    });
+  }
+
+  async buildDailyGraphic(dayKey: string): Promise<Buffer> {
+    const rows = this.#store
+      .getTopDaily(this.#config.guildId, dayKey, 100)
+      .filter((row) => row.xp > 0 && this.#guild.members.cache.has(row.userId))
+      .slice(0, this.#config.weeklyTopCount);
+    return this.#buildRecapGraphic(rows, {
+      heading: "Daily Top XP",
+      xpLabel: "DAILY XP",
+      emptyMessage: "No XP recorded for this day.",
+      dateLabel: formatDayLabel(dayKey),
     });
   }
 

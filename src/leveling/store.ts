@@ -46,6 +46,7 @@ export interface AwardXpInput {
   readonly dayKey?: string;
   readonly timestampMs: number;
   readonly countDelta?: number;
+  readonly isDuoVoice?: boolean;
   readonly curve?: LevelCurve;
 }
 
@@ -119,10 +120,17 @@ CREATE TABLE IF NOT EXISTS leveling_daily (
   media_xp INTEGER NOT NULL DEFAULT 0,
   reaction_xp INTEGER NOT NULL DEFAULT 0,
   voice_xp INTEGER NOT NULL DEFAULT 0,
+  duo_voice_minutes INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (guild_id, day_key, user_id)
 );
 CREATE INDEX IF NOT EXISTS leveling_daily_rank
   ON leveling_daily (guild_id, day_key, xp DESC, user_id ASC);
+CREATE TABLE IF NOT EXISTS leveling_daily_posts (
+  guild_id TEXT NOT NULL,
+  day_key TEXT NOT NULL,
+  posted_at INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, day_key)
+);
 CREATE TABLE IF NOT EXISTS leveling_titles (
   guild_id TEXT NOT NULL,
   level INTEGER NOT NULL,
@@ -235,6 +243,12 @@ export class LevelingStore {
   constructor(db: DatabaseSync) {
     this.#db = db;
     this.#db.exec(LEVELING_SCHEMA);
+    const cols = this.#db.prepare("PRAGMA table_info(leveling_daily)").all() as { name: string }[];
+    if (!cols.some((col) => col.name === "duo_voice_minutes")) {
+      this.#db.exec(
+        "ALTER TABLE leveling_daily ADD COLUMN duo_voice_minutes INTEGER NOT NULL DEFAULT 0",
+      );
+    }
   }
 
   #transaction<T>(run: () => T): T {
@@ -377,6 +391,15 @@ export class LevelingStore {
     return rows.map(toPeriodRecord);
   }
 
+  getDuoVoiceMinutes(guildId: string, dayKey: string, userId: string): number {
+    const row = this.#db
+      .prepare(
+        "SELECT duo_voice_minutes FROM leveling_daily WHERE guild_id = ? AND day_key = ? AND user_id = ?",
+      )
+      .get(guildId, dayKey, userId) as { duo_voice_minutes: number } | undefined;
+    return row?.duo_voice_minutes ?? 0;
+  }
+
   getTopMonthly(guildId: string, monthKey: string, limit: number): PeriodXpRecord[] {
     const rows = this.#db
       .prepare(
@@ -496,17 +519,19 @@ export class LevelingStore {
         );
 
       const dayKey = input.dayKey ?? dayKeyForTimestamp(input.timestampMs);
+      const duoVoiceDelta = input.isDuoVoice === true ? countDelta : 0;
       this.#db
         .prepare(
           `INSERT INTO leveling_daily (
-             guild_id, day_key, user_id, xp, text_xp, media_xp, reaction_xp, voice_xp
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             guild_id, day_key, user_id, xp, text_xp, media_xp, reaction_xp, voice_xp, duo_voice_minutes
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (guild_id, day_key, user_id) DO UPDATE SET
              xp = leveling_daily.xp + excluded.xp,
              text_xp = leveling_daily.text_xp + excluded.text_xp,
              media_xp = leveling_daily.media_xp + excluded.media_xp,
              reaction_xp = leveling_daily.reaction_xp + excluded.reaction_xp,
-             voice_xp = leveling_daily.voice_xp + excluded.voice_xp`,
+             voice_xp = leveling_daily.voice_xp + excluded.voice_xp,
+             duo_voice_minutes = leveling_daily.duo_voice_minutes + excluded.duo_voice_minutes`,
         )
         .run(
           input.guildId,
@@ -517,6 +542,7 @@ export class LevelingStore {
           mediaXp,
           reactionXp,
           voiceXp,
+          duoVoiceDelta,
         );
 
       const unlockedMilestone = this.getHighestMilestoneBetween(
@@ -612,6 +638,23 @@ export class LevelingStore {
          VALUES (?, ?, ?)`,
       )
       .run(guildId, weekKey, now);
+  }
+
+  hasPostedDaily(guildId: string, dayKey: string): boolean {
+    return (
+      this.#db
+        .prepare("SELECT 1 FROM leveling_daily_posts WHERE guild_id = ? AND day_key = ?")
+        .get(guildId, dayKey) !== undefined
+    );
+  }
+
+  markDailyPosted(guildId: string, dayKey: string, now: number): void {
+    this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO leveling_daily_posts (guild_id, day_key, posted_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(guildId, dayKey, now);
   }
 
   getBackfillState(guildId: string, channelId: string): BackfillChannelState | undefined {

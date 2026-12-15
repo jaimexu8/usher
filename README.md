@@ -34,11 +34,13 @@ An isolated XP and leveling system runs only in guild `401520007227506698` (not 
 - **Text messages**: `15 XP` with a `30s` per-user cooldown (all text channels included, bots ignored).
 - **Links & media** (attachments or URLs): `30 XP` with an independent `60s` per-user cooldown (falls back to regular text XP if the media cooldown is active and text cooldown is ready).
 - **Reactions received**: `5 XP` to the message author (live reactions ignore bots, self-reactions, and duplicate toggles).
-- **Voice channels**: Outside the server AFK channel, when at least 2 eligible users (non-bot, not self-muted, not self-deafened) are in the call, each eligible user earns `eligibleCount - 1` XP per minute (no cap).
+- **Voice channels**: Outside the server AFK channel, when at least 2 eligible users (non-bot, not self-muted, not self-deafened) are in the call, each eligible user earns `eligibleCount - 1` XP per minute. Duo calls (exactly 2 eligible users) are capped at 3 hours (180 minutes) per day per user; calls with 3 or more eligible users are uncapped.
+- **24/7 voice presence**: Usher sits unmuted and undeafened in voice channel `1108254377564704868`, automatically rejoining if disconnected or moved, and never counts toward voice XP.
 - **Level curve**: `round(0.5 * L^2 + 20 * L + 100)` XP to advance from level `L` to `L + 1`.
 - **Notifications**:
   - Regular level-ups are announced in channel `454356608206635009`.
   - Reaching a milestone title threshold posts only the milestone message in the text channel where it occurred, falling back to `783199093232762882` for voice XP or non-sendable channels.
+- **Daily Top 5 graphic**: Posted every day at 12:30 AM `America/New_York` in channel `783199093232762882` for the previous day's 12:00 AM to 12:00 AM window.
 - **Weekly Top 5 graphic**: Posted every Sunday at 12:00 PM `America/New_York` in channel `434136230406651905`.
 
 ### Leveling Slash Commands
@@ -191,6 +193,7 @@ src/
     store.ts            SQLite persistence for XP, weekly buckets, titles, and backfill state
     titles-file.ts      Loader/validator for repo-tracked default milestone titles
     titles.json         Repo-tracked default milestone titles (every 10 levels)
+    voice-anchor.ts     24/7 voice channel presence with immediate rejoin on disconnect or move
   mc/
     rpc.ts              JSON-RPC 2.0 WebSocket client with reconnect/backoff
     server.ts           Minecraft server state sync and event emitter

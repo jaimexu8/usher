@@ -12,6 +12,7 @@ import {
   hasLinkOrMedia,
   levelProgress,
   monthKeyForTimestamp,
+  previousDayKey,
   previousWeekKey,
   totalXpForLevel,
   voiceXpPerMinute,
@@ -92,9 +93,15 @@ describe("leveling math & schedule", () => {
     assert.equal(previousWeekKey("2026-12-13"), "2026-12-06");
     assert.equal(formatWeekRange("2026-12-06"), "Dec 6 - Dec 13");
     assert.equal(dayKeyForTimestamp(atNoon), "2026-12-13");
+    assert.equal(previousDayKey("2026-12-13"), "2026-12-12");
     assert.equal(monthKeyForTimestamp(atNoon), "2026-12");
     assert.equal(formatDayLabel("2026-12-13"), "Dec 13, 2026");
     assert.equal(formatMonthLabel("2026-12"), "December 2026");
+
+    // 12:15 AM EST on Dec 15 belongs to 2026-12-15, not 2026-12-14
+    const afterMidnightEst = Date.parse("2026-12-15T05:15:00Z");
+    assert.equal(dayKeyForTimestamp(afterMidnightEst), "2026-12-15");
+    assert.equal(previousDayKey(dayKeyForTimestamp(afterMidnightEst)), "2026-12-14");
   });
 
   it("tracks daily and monthly XP buckets in SQLite", () => {
@@ -376,6 +383,38 @@ describe("LevelingEngine", () => {
     assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u3")?.voiceXp, 2);
     assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u4"), undefined);
     assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u5"), undefined);
+  });
+
+  it("caps duo voice XP at 180 minutes per day while leaving 3+ calls uncapped", () => {
+    const store = makeStore();
+    const engine = new LevelingEngine({
+      store,
+      announceLevelUp: () => Promise.resolve(),
+      announceMilestone: () => Promise.resolve(),
+      log: silentLog,
+    });
+
+    const day1Start = Date.parse("2026-12-15T15:00:00Z");
+    for (let i = 0; i < 185; i++) {
+      engine.tickVoice(
+        [{ channelId: "vc1", eligibleUserIds: ["u1", "u2"] }],
+        day1Start + i * 60_000,
+      );
+    }
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u1")?.voiceXp, 180);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u2")?.voiceXp, 180);
+
+    // 3+ eligible users is uncapped even after hitting the daily duo cap
+    engine.tickVoice(
+      [{ channelId: "vc1", eligibleUserIds: ["u1", "u2", "u3"] }],
+      day1Start + 200 * 60_000,
+    );
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u1")?.voiceXp, 182);
+
+    // Next day resets the duo cap
+    const day2Start = Date.parse("2026-12-16T15:00:00Z");
+    engine.tickVoice([{ channelId: "vc1", eligibleUserIds: ["u1", "u2"] }], day2Start);
+    assert.equal(store.getUser(LEVELING_CONFIG.guildId, "u1")?.voiceXp, 183);
   });
 });
 
