@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import type { VoiceConnection } from "@discordjs/voice";
+import { Events, type Client, type Guild } from "discord.js";
 import { replayBackfillMessages } from "../src/leveling/backfill.ts";
 import { formatAllTimeLeaderboard } from "../src/leveling/commands.ts";
 import {
@@ -27,6 +30,7 @@ import {
 import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
 import { eligibleVoiceUserIds } from "../src/leveling/service.ts";
 import { LevelingStore } from "../src/leveling/store.ts";
+import { VoiceAnchor } from "../src/leveling/voice-anchor.ts";
 import type { Logger } from "../src/log.ts";
 
 const silentLog: Logger = {
@@ -599,5 +603,70 @@ describe("all-time leaderboard formatting", () => {
       assert.ok(lines.length <= 8);
       assert.equal(lines.at(-1)?.startsWith("**Tier"), false);
     }
+  });
+});
+
+describe("VoiceAnchor", () => {
+  it("rejoins without destroying the existing connection on move or disconnect, and destroys only on stop", () => {
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const guild = { id: "guild-1", members: { me: { voice: { channelId: "vc-target" } } } };
+
+    let joinCalls = 0;
+    let destroyCalls = 0;
+    const fakeConn = Object.assign(new EventEmitter(), {
+      state: { status: "ready" },
+      destroy: () => {
+        destroyCalls += 1;
+        fakeConn.state.status = "destroyed";
+      },
+    });
+
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      channelId: "vc-target",
+      log: silentLog,
+      join: () => {
+        joinCalls += 1;
+        return fakeConn as unknown as VoiceConnection;
+      },
+    });
+
+    anchor.start();
+    assert.equal(joinCalls, 1);
+    assert.equal(destroyCalls, 0);
+
+    // Dragged to another channel
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-other" },
+    );
+    assert.equal(joinCalls, 2);
+    assert.equal(destroyCalls, 0);
+
+    // Disconnected
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: null },
+    );
+    assert.equal(joinCalls, 3);
+    assert.equal(destroyCalls, 0);
+
+    // Returning to target channel does not trigger another join
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: null },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+    );
+    assert.equal(joinCalls, 3);
+    assert.equal(destroyCalls, 0);
+
+    // Only one listener per event attached to the reused connection
+    assert.equal(fakeConn.listenerCount("error"), 1);
+
+    anchor.stop();
+    assert.equal(destroyCalls, 1);
   });
 });

@@ -12,6 +12,7 @@ export interface VoiceAnchorDeps {
   readonly guild: Guild;
   readonly channelId: string;
   readonly log: Logger;
+  readonly join?: () => VoiceConnection;
 }
 
 export class VoiceAnchor {
@@ -19,6 +20,7 @@ export class VoiceAnchor {
   readonly #guild: Guild;
   readonly #channelId: string;
   readonly #log: Logger;
+  readonly #joinFn: () => VoiceConnection;
   #connection: VoiceConnection | undefined;
   #stopped = false;
 
@@ -27,10 +29,20 @@ export class VoiceAnchor {
     this.#guild = deps.guild;
     this.#channelId = deps.channelId;
     this.#log = deps.log;
+    this.#joinFn =
+      deps.join ??
+      (() =>
+        joinVoiceChannel({
+          channelId: this.#channelId,
+          guildId: this.#guild.id,
+          adapterCreator: this.#guild.voiceAdapterCreator,
+          selfDeaf: false,
+          selfMute: false,
+        }));
   }
 
   start(): void {
-    this.#connect();
+    this.#join();
     this.#client.on(Events.VoiceStateUpdate, (_oldState, newState) => {
       if (this.#stopped) return;
       if (newState.guild.id !== this.#guild.id) return;
@@ -39,16 +51,12 @@ export class VoiceAnchor {
       this.#log.info(
         `voice state changed to ${newState.channelId ?? "disconnected"}; rejoining ${this.#channelId}`,
       );
-      this.#connect();
+      this.#join();
     });
   }
 
   stop(): void {
     this.#stopped = true;
-    this.#destroyConnection();
-  }
-
-  #destroyConnection(): void {
     const existing = this.#connection;
     this.#connection = undefined;
     if (existing !== undefined && existing.state.status !== VoiceConnectionStatus.Destroyed) {
@@ -56,16 +64,10 @@ export class VoiceAnchor {
     }
   }
 
-  #connect(): void {
+  #join(): void {
     if (this.#stopped) return;
-    this.#destroyConnection();
-    const connection = joinVoiceChannel({
-      channelId: this.#channelId,
-      guildId: this.#guild.id,
-      adapterCreator: this.#guild.voiceAdapterCreator,
-      selfDeaf: false,
-      selfMute: false,
-    });
+    const connection = this.#joinFn();
+    if (connection === this.#connection) return;
     this.#connection = connection;
 
     connection.on("error", (error) => {
@@ -86,8 +88,9 @@ export class VoiceAnchor {
       ]);
     } catch {
       if (this.#stopped || this.#connection !== connection) return;
+      if (this.#guild.members.me?.voice.channelId === this.#channelId) return;
       this.#log.info(`disconnected from voice channel ${this.#channelId}; rejoining`);
-      this.#connect();
+      this.#join();
     }
   }
 }
