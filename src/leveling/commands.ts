@@ -61,7 +61,7 @@ export function formatAllTimeLeaderboard(
   }
 
   const formatEntry = (entry: AllTimeLeaderboardEntry): string =>
-    `\`${entry.rank}\` <@${entry.userId}> — **Level ${entry.level}** (${entry.xp.toLocaleString("en-US")} XP)`;
+    `\`${entry.rank}\` <@${entry.userId}> · \`Level ${entry.level}\` · \`${entry.xp.toLocaleString("en-US")} XP\``;
 
   const sortedTitles = [...titles].sort((a, b) => a.level - b.level);
   const sections: Section[] = [];
@@ -389,7 +389,7 @@ export class LevelingCommands {
         const level = user?.level ?? 0;
         const title = this.#store.getTitleForLevel(this.#config.guildId, level)?.title;
         const titleSuffix = title === undefined ? "" : ` · ${escapeMarkdown(title)}`;
-        return `\`${index + 1}\` <@${entry.userId}> — **+${entry.xp.toLocaleString("en-US")} XP** (Lvl ${level}${titleSuffix})`;
+        return `\`${index + 1}\` <@${entry.userId}> · \`+${entry.xp.toLocaleString("en-US")} XP\` · \`Level ${level}\`${titleSuffix}`;
       });
       const embed = new EmbedBuilder()
         .setColor(0x161922)

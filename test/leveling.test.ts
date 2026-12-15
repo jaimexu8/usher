@@ -446,11 +446,11 @@ describe("all-time leaderboard formatting", () => {
       [
         "**Tier 30 (Level 30+)**",
         "**Tier 20 (Level 20-29)**",
-        "`1` <@111> — **Level 25** (10,000 XP)",
+        "`1` <@111> · `Level 25` · `10,000 XP`",
         "**Tier 10 (Level 10-19)**",
-        "`2` <@222> — **Level 12** (2,500 XP)",
+        "`2` <@222> · `Level 12` · `2,500 XP`",
         "**Level 0-9**",
-        "`3` <@333> — **Level 4** (500 XP)",
+        "`3` <@333> · `Level 4` · `500 XP`",
       ].join("\n"),
     );
   });
