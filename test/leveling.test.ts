@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import type { VoiceConnection } from "@discordjs/voice";
+import { VoiceConnectionStatus, type VoiceConnection } from "@discordjs/voice";
 import { Events, type Client, type Guild } from "discord.js";
 import { replayBackfillMessages } from "../src/leveling/backfill.ts";
 import { formatAllTimeLeaderboard } from "../src/leveling/commands.ts";
@@ -667,6 +667,280 @@ describe("VoiceAnchor", () => {
 
     anchor.stop();
     assert.equal(destroyCalls, 1);
+  });
+
+  it("waits out a Discord timeout without spamming joins and rejoins immediately upon expiry", (t) => {
+    const startMs = 1_700_000_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: startMs });
+
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const me: {
+      voice: { channelId: string | null };
+      communicationDisabledUntilTimestamp: number | null;
+    } = {
+      voice: { channelId: "vc-target" },
+      communicationDisabledUntilTimestamp: null,
+    };
+    const guild = { id: "guild-1", shardId: 0, members: { me } };
+
+    let joinCalls = 0;
+    const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
+    const fakeConn = Object.assign(new EventEmitter(), {
+      state: connState,
+      destroy: () => {
+        connState.status = VoiceConnectionStatus.Destroyed;
+      },
+    });
+
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      channelId: "vc-target",
+      log: silentLog,
+      timeoutGraceMs: 100,
+      retryBaseMs: 1_000,
+      join: () => {
+        joinCalls += 1;
+        if (
+          me.communicationDisabledUntilTimestamp !== null &&
+          Date.now() < me.communicationDisabledUntilTimestamp
+        ) {
+          connState.status = VoiceConnectionStatus.Signalling;
+        } else {
+          connState.status = VoiceConnectionStatus.Ready;
+          me.voice.channelId = "vc-target";
+        }
+        return fakeConn as unknown as VoiceConnection;
+      },
+    });
+
+    anchor.start();
+    assert.equal(joinCalls, 1);
+
+    const timeoutUntilMs = startMs + 60_000;
+    me.voice.channelId = null;
+
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: null },
+    );
+    assert.equal(joinCalls, 2);
+
+    me.communicationDisabledUntilTimestamp = timeoutUntilMs;
+    client.emit(
+      Events.GuildMemberUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1" },
+      {
+        guild: { id: "guild-1" },
+        id: "bot-1",
+        communicationDisabledUntilTimestamp: timeoutUntilMs,
+      },
+    );
+
+    connState.status = VoiceConnectionStatus.Disconnected;
+    fakeConn.emit(VoiceConnectionStatus.Disconnected);
+
+    t.mock.timers.tick(59_999);
+    assert.equal(joinCalls, 2);
+
+    t.mock.timers.tick(101);
+    assert.equal(joinCalls, 3);
+    assert.equal(me.voice.channelId, "vc-target");
+
+    anchor.stop();
+  });
+
+  it("rejoins immediately when a moderator clears an active timeout early or updates timeout duration", (t) => {
+    const startMs = 1_700_000_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: startMs });
+
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const me: {
+      voice: { channelId: string | null };
+      communicationDisabledUntilTimestamp: number | null;
+    } = {
+      voice: { channelId: null },
+      communicationDisabledUntilTimestamp: startMs + 600_000,
+    };
+    const guild = { id: "guild-1", shardId: 0, members: { me } };
+
+    let joinCalls = 0;
+    const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
+    const fakeConn = Object.assign(new EventEmitter(), {
+      state: connState,
+      destroy: () => {
+        connState.status = VoiceConnectionStatus.Destroyed;
+      },
+    });
+
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      channelId: "vc-target",
+      log: silentLog,
+      timeoutGraceMs: 50,
+      join: () => {
+        joinCalls += 1;
+        me.voice.channelId = "vc-target";
+        return fakeConn as unknown as VoiceConnection;
+      },
+    });
+
+    anchor.start();
+    assert.equal(joinCalls, 0);
+
+    t.mock.timers.tick(15_000);
+    assert.equal(joinCalls, 0);
+
+    me.communicationDisabledUntilTimestamp = startMs + 45_000;
+    client.emit(
+      Events.GuildMemberUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1" },
+      {
+        guild: { id: "guild-1" },
+        id: "bot-1",
+        communicationDisabledUntilTimestamp: startMs + 45_000,
+      },
+    );
+    t.mock.timers.tick(10_000);
+    assert.equal(joinCalls, 0);
+
+    me.communicationDisabledUntilTimestamp = null;
+    client.emit(
+      Events.GuildMemberUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1" },
+      { guild: { id: "guild-1" }, id: "bot-1", communicationDisabledUntilTimestamp: null },
+    );
+
+    assert.equal(joinCalls, 1);
+    assert.equal(me.voice.channelId, "vc-target");
+
+    anchor.stop();
+  });
+
+  it("discovers missed timeout events via REST fallback and recovers from stuck Signalling, channel unlocks, and shard resets", async (t) => {
+    const startMs = 1_700_000_000_000;
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: startMs });
+
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const me: {
+      voice: { channelId: string | null };
+      communicationDisabledUntilTimestamp: number | null;
+    } = {
+      voice: { channelId: "vc-target" },
+      communicationDisabledUntilTimestamp: null,
+    };
+    const guild = { id: "guild-1", shardId: 0, members: { me } };
+
+    let joinCalls = 0;
+    let fetchCalls = 0;
+    let remoteTimeoutUntilMs: number | null = null;
+    let shouldStallInSignalling = false;
+    const destroyedAdapterFlags: boolean[] = [];
+
+    const makeConn = (status: VoiceConnectionStatus) => {
+      const state: { status: VoiceConnectionStatus } = { status };
+      const conn = Object.assign(new EventEmitter(), {
+        state,
+        destroy: (adapterAvailable = true) => {
+          destroyedAdapterFlags.push(adapterAvailable);
+          state.status = VoiceConnectionStatus.Destroyed;
+          conn.emit(VoiceConnectionStatus.Destroyed);
+        },
+      });
+      return conn;
+    };
+
+    let activeConn = makeConn(VoiceConnectionStatus.Ready);
+
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      channelId: "vc-target",
+      log: silentLog,
+      timeoutGraceMs: 50,
+      retryBaseMs: 1_000,
+      fetchTimeoutUntilMs: () => {
+        fetchCalls += 1;
+        return Promise.resolve(remoteTimeoutUntilMs);
+      },
+      join: () => {
+        joinCalls += 1;
+        if (activeConn.state.status === VoiceConnectionStatus.Destroyed) {
+          activeConn = makeConn(
+            shouldStallInSignalling
+              ? VoiceConnectionStatus.Signalling
+              : VoiceConnectionStatus.Ready,
+          );
+        } else if (
+          shouldStallInSignalling ||
+          (remoteTimeoutUntilMs !== null && Date.now() < remoteTimeoutUntilMs)
+        ) {
+          activeConn.state.status = VoiceConnectionStatus.Signalling;
+        } else {
+          activeConn.state.status = VoiceConnectionStatus.Ready;
+        }
+        return activeConn as unknown as VoiceConnection;
+      },
+    });
+
+    anchor.start();
+    assert.equal(joinCalls, 1);
+
+    remoteTimeoutUntilMs = startMs + 10_000;
+    me.voice.channelId = null;
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: null },
+    );
+    assert.equal(joinCalls, 2);
+
+    t.mock.timers.tick(1_000);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(fetchCalls, 1);
+    assert.equal(joinCalls, 2);
+
+    shouldStallInSignalling = true;
+    t.mock.timers.tick(9_050);
+    assert.equal(joinCalls, 3);
+
+    t.mock.timers.tick(1_000);
+    await Promise.resolve();
+    assert.equal(joinCalls, 4);
+
+    shouldStallInSignalling = false;
+    t.mock.timers.tick(2_000);
+    await Promise.resolve();
+    assert.equal(destroyedAdapterFlags.includes(false), true);
+    assert.equal(joinCalls, 5);
+
+    client.emit(Events.ChannelUpdate, { id: "vc-target" }, { id: "vc-target" });
+    assert.equal(joinCalls, 6);
+
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "user-2", channelId: "vc-target" },
+      { guild: { id: "guild-1" }, id: "user-2", channelId: null },
+    );
+    assert.equal(joinCalls, 7);
+
+    me.voice.channelId = "vc-target";
+    client.emit(
+      Events.VoiceStateUpdate,
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: null },
+      { guild: { id: "guild-1" }, id: "bot-1", channelId: "vc-target" },
+    );
+
+    me.voice.channelId = null;
+    activeConn.state.status = VoiceConnectionStatus.Destroyed;
+    activeConn.emit(VoiceConnectionStatus.Destroyed);
+    client.emit(Events.ShardResume, 0);
+    assert.equal(joinCalls, 8);
+
+    anchor.stop();
   });
 });
 
