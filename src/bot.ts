@@ -368,10 +368,8 @@ export class Bot {
     const soundboard = new Soundboard({
       dir: this.#config.soundsDir,
       log: this.#log.child("sounds"),
-      hasListeners: () => {
-        const channel = voiceGuild.channels.cache.get(LEVELING_CONFIG.anchorVoiceChannelId);
-        return channel?.isVoiceBased() === true && channel.members.some((m) => !m.user.bot);
-      },
+      hasListeners: () =>
+        voiceGuild.members.me?.voice.channel?.members.some((m) => !m.user.bot) === true,
       settings: () => readSoundboardSettings(this.#store),
     });
     const clips = this.#store.voice();

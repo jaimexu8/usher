@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { VoiceConnectionStatus, type VoiceConnection } from "@discordjs/voice";
-import { Events, type Client, type Guild } from "discord.js";
+import { ChannelType, Collection, Events, type Client, type Guild } from "discord.js";
 import { replayBackfillMessages } from "../src/leveling/backfill.ts";
 import { formatAllTimeLeaderboard } from "../src/leveling/commands.ts";
 import {
@@ -30,7 +30,11 @@ import {
 import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
 import { LevelingService, eligibleVoiceUserIds } from "../src/leveling/service.ts";
 import { LevelingStore } from "../src/leveling/store.ts";
-import { VoiceAnchor, type ServerVoiceReset } from "../src/leveling/voice-anchor.ts";
+import {
+  VoiceAnchor,
+  pickVoiceChannel,
+  type ServerVoiceReset,
+} from "../src/leveling/voice-anchor.ts";
 import type { Logger } from "../src/log.ts";
 
 const silentLog: Logger = {
@@ -606,9 +610,134 @@ describe("all-time leaderboard formatting", () => {
 });
 
 describe("VoiceAnchor", () => {
+  const noChannels = { cache: new Collection() };
+
+  it("picks the channel with the most people, keeping the current one on ties", () => {
+    const options = [
+      { id: "vc-a", humans: 2, position: 0 },
+      { id: "vc-b", humans: 3, position: 1 },
+      { id: "vc-c", humans: 3, position: 2 },
+    ];
+    assert.equal(pickVoiceChannel(options, "vc-a", "vc-a"), "vc-b");
+    assert.equal(pickVoiceChannel(options, "vc-c", "vc-a"), "vc-c");
+    const empty = options.map((option) => ({ ...option, humans: 0 }));
+    assert.equal(pickVoiceChannel(empty, "vc-c", "vc-a"), "vc-c");
+    assert.equal(pickVoiceChannel(empty, "vc-gone", "vc-a"), "vc-a");
+    assert.equal(pickVoiceChannel([], "vc-gone", "vc-a"), "vc-gone");
+  });
+
+  it("follows the busiest voice channel, ignoring the AFK channel, bots, and channels it cannot join, and returns when dragged away", () => {
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const occupants = new Map<string, Set<string>>();
+    const bots = new Set(["bot-1", "other-bot-1", "other-bot-2"]);
+    const channel = (
+      id: string,
+      position: number,
+      joinable = true,
+      type = ChannelType.GuildVoice,
+    ) => {
+      occupants.set(id, new Set());
+      return {
+        id,
+        type,
+        position,
+        joinable,
+        get members() {
+          return new Collection(
+            [...(occupants.get(id) ?? [])].map((userId) => [
+              userId,
+              { user: { bot: bots.has(userId) } },
+            ]),
+          );
+        },
+      };
+    };
+    const channels = new Collection(
+      [
+        channel("vc-home", 0),
+        channel("vc-a", 1),
+        channel("vc-afk", 2),
+        channel("vc-locked", 3, false),
+        channel("stage", 4, true, ChannelType.GuildStageVoice),
+      ].map((c) => [c.id, c]),
+    );
+    const me = { voice: { channelId: null as string | null } };
+    const guild = {
+      id: "guild-1",
+      afkChannelId: "vc-afk",
+      channels: { cache: channels },
+      members: { me },
+    };
+    const fakeConn = Object.assign(new EventEmitter(), {
+      state: { status: VoiceConnectionStatus.Ready },
+      destroy: () => undefined,
+    });
+    const joins: string[] = [];
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      fallbackChannelId: "vc-home",
+      log: silentLog,
+      join: (channelId) => {
+        joins.push(channelId);
+        return fakeConn as unknown as VoiceConnection;
+      },
+    });
+    const move = (userId: string, from: string | null, to: string | null) => {
+      if (from !== null) occupants.get(from)?.delete(userId);
+      if (to !== null) occupants.get(to)?.add(userId);
+      if (userId === "bot-1") me.voice.channelId = to;
+      client.emit(
+        Events.VoiceStateUpdate,
+        { guild: { id: "guild-1" }, id: userId, channelId: from },
+        { guild: { id: "guild-1" }, id: userId, channelId: to },
+      );
+    };
+
+    anchor.start();
+    assert.deepEqual(joins, ["vc-home"]);
+    move("bot-1", null, "vc-home");
+
+    move("user-1", null, "vc-a");
+    assert.deepEqual(joins, ["vc-home", "vc-a"]);
+    move("bot-1", "vc-home", "vc-a");
+
+    for (const userId of ["user-2", "user-3"]) move(userId, null, "vc-afk");
+    for (const userId of ["user-4", "user-5"]) move(userId, null, "vc-locked");
+    for (const userId of ["user-6", "user-7"]) move(userId, null, "stage");
+    move("other-bot-1", null, "vc-home");
+    move("other-bot-2", null, "vc-home");
+    assert.deepEqual(joins, ["vc-home", "vc-a"]);
+
+    move("user-8", null, "vc-home");
+    assert.deepEqual(joins, ["vc-home", "vc-a"]);
+
+    move("bot-1", "vc-a", "vc-home");
+    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a"]);
+    move("bot-1", "vc-home", "vc-a");
+
+    move("user-9", null, "vc-home");
+    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home"]);
+    move("bot-1", "vc-a", "vc-home");
+
+    move("user-1", "vc-a", null);
+    move("user-8", "vc-home", null);
+    move("user-9", "vc-home", null);
+    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home"]);
+
+    move("bot-1", "vc-home", null);
+    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home", "vc-home"]);
+
+    anchor.stop();
+  });
+
   it("rejoins without destroying the existing connection on move or disconnect, and destroys only on stop", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
-    const guild = { id: "guild-1", members: { me: { voice: { channelId: "vc-target" } } } };
+    const guild = {
+      id: "guild-1",
+      channels: noChannels,
+      members: { me: { voice: { channelId: "vc-target" } } },
+    };
 
     let joinCalls = 0;
     let destroyCalls = 0;
@@ -623,7 +752,7 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLog,
       join: () => {
         joinCalls += 1;
@@ -681,7 +810,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: "vc-target" },
       communicationDisabledUntilTimestamp: null,
     };
-    const guild = { id: "guild-1", shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
@@ -695,7 +824,7 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 100,
       retryBaseMs: 1_000,
@@ -763,7 +892,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: null },
       communicationDisabledUntilTimestamp: startMs + 600_000,
     };
-    const guild = { id: "guild-1", shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
@@ -777,7 +906,7 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 50,
       join: () => {
@@ -831,7 +960,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: "vc-target" },
       communicationDisabledUntilTimestamp: null,
     };
-    const guild = { id: "guild-1", shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     let fetchCalls = 0;
@@ -857,7 +986,7 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 50,
       retryBaseMs: 1_000,
@@ -944,7 +1073,11 @@ describe("VoiceAnchor", () => {
   });
   it("undoes a server mute or deafen on itself right away and ignores other members", async () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
-    const guild = { id: "guild-1", members: { me: { voice: { channelId: "vc-target" } } } };
+    const guild = {
+      id: "guild-1",
+      channels: noChannels,
+      members: { me: { voice: { channelId: "vc-target" } } },
+    };
     const fakeConn = Object.assign(new EventEmitter(), {
       state: { status: VoiceConnectionStatus.Ready },
       destroy: () => undefined,
@@ -954,7 +1087,7 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLog,
       join: () => fakeConn as unknown as VoiceConnection,
       resetServerVoice: (reset) => {

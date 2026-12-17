@@ -14,7 +14,7 @@ import {
   type AudioResource,
   type VoiceConnection,
 } from "@discordjs/voice";
-import { Events, type Client, type Guild } from "discord.js";
+import { Collection, Events, type Client, type Guild } from "discord.js";
 import { VoiceAnchor } from "../src/leveling/voice-anchor.ts";
 import { silentLogger } from "../src/log.ts";
 import {
@@ -422,7 +422,11 @@ describe("Soundboard", () => {
 describe("VoiceAnchor onConnection", () => {
   it("reports each new connection once and not when the same connection is reused", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
-    const guild = { id: "guild-1", members: { me: { voice: { channelId: "vc-target" } } } };
+    const guild = {
+      id: "guild-1",
+      channels: { cache: new Collection() },
+      members: { me: { voice: { channelId: "vc-target" } } },
+    };
     const fakeConn = Object.assign(new EventEmitter(), {
       state: { status: "ready" },
       destroy: () => {
@@ -433,7 +437,7 @@ describe("VoiceAnchor onConnection", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      channelId: "vc-target",
+      fallbackChannelId: "vc-target",
       log: silentLogger,
       join: () => fakeConn as unknown as VoiceConnection,
       onConnection: (connection) => seen.push(connection),

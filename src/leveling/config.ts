@@ -10,7 +10,7 @@ export interface LevelingConfig {
   readonly milestoneChannelId: string;
   readonly dailyRecapChannelId: string;
   readonly weeklyRecapChannelId: string;
-  readonly anchorVoiceChannelId: string;
+  readonly fallbackVoiceChannelId: string;
   readonly textXp: number;
   readonly textCooldownMs: number;
   readonly mediaXp: number;
@@ -34,7 +34,7 @@ export const LEVELING_CONFIG: LevelingConfig = {
   milestoneChannelId: "434136230406651905",
   dailyRecapChannelId: "783199093232762882",
   weeklyRecapChannelId: "434136230406651905",
-  anchorVoiceChannelId: "1108254377564704868",
+  fallbackVoiceChannelId: "1108254377564704868",
   textXp: 15,
   textCooldownMs: 30_000,
   mediaXp: 30,

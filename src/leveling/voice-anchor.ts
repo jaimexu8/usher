@@ -5,6 +5,7 @@ import {
   type VoiceConnection,
 } from "@discordjs/voice";
 import {
+  ChannelType,
   Events,
   type Client,
   type DMChannel,
@@ -30,12 +31,32 @@ export interface ServerVoiceReset {
   readonly deaf?: false;
 }
 
+export interface VoiceChannelOption {
+  readonly id: string;
+  readonly humans: number;
+  readonly position: number;
+}
+
+export function pickVoiceChannel(
+  options: readonly VoiceChannelOption[],
+  currentId: string,
+  fallbackId: string,
+): string {
+  const most = Math.max(0, ...options.map((option) => option.humans));
+  const busiest = options
+    .filter((option) => option.humans === most)
+    .toSorted((a, b) => a.position - b.position);
+  if (busiest.some((option) => option.id === currentId)) return currentId;
+  if (busiest.some((option) => option.id === fallbackId)) return fallbackId;
+  return busiest[0]?.id ?? currentId;
+}
+
 export interface VoiceAnchorDeps {
   readonly client: Client<true>;
   readonly guild: Guild;
-  readonly channelId: string;
+  readonly fallbackChannelId: string;
   readonly log: Logger;
-  readonly join?: () => VoiceConnection;
+  readonly join?: (channelId: string) => VoiceConnection;
   readonly onConnection?: ((connection: VoiceConnection) => void) | undefined;
   readonly resetServerVoice?: (reset: ServerVoiceReset) => Promise<void>;
   readonly fetchTimeoutUntilMs?: () => Promise<number | null>;
@@ -50,9 +71,9 @@ export interface VoiceAnchorDeps {
 export class VoiceAnchor {
   readonly #client: Client<true>;
   readonly #guild: Guild;
-  readonly #channelId: string;
+  readonly #fallbackChannelId: string;
   readonly #log: Logger;
-  readonly #joinFn: () => VoiceConnection;
+  readonly #joinFn: (channelId: string) => VoiceConnection;
   readonly #onConnection: ((connection: VoiceConnection) => void) | undefined;
   readonly #resetServerVoice: (reset: ServerVoiceReset) => Promise<void>;
   readonly #fetchTimeoutUntilMs: (() => Promise<number | null>) | undefined;
@@ -86,6 +107,7 @@ export class VoiceAnchor {
   };
 
   #connection: VoiceConnection | undefined;
+  #channelId: string;
   #voiceChannelId: string | null = null;
   #timedOutUntilMs: number | null | undefined;
   #scheduledTimeoutUntilMs: number | undefined;
@@ -100,13 +122,14 @@ export class VoiceAnchor {
   constructor(deps: VoiceAnchorDeps) {
     this.#client = deps.client;
     this.#guild = deps.guild;
-    this.#channelId = deps.channelId;
+    this.#fallbackChannelId = deps.fallbackChannelId;
+    this.#channelId = deps.fallbackChannelId;
     this.#log = deps.log;
     this.#joinFn =
       deps.join ??
-      (() =>
+      ((channelId) =>
         joinVoiceChannel({
-          channelId: this.#channelId,
+          channelId,
           guildId: this.#guild.id,
           adapterCreator: this.#guild.voiceAdapterCreator,
           selfDeaf: false,
@@ -139,6 +162,7 @@ export class VoiceAnchor {
 
   start(): void {
     this.#voiceChannelId = this.#guild.members.me?.voice.channelId ?? null;
+    this.#channelId = this.#voiceChannelId ?? this.#fallbackChannelId;
     this.#timedOutUntilMs = undefined;
 
     this.#client.on(Events.VoiceStateUpdate, this.#onVoiceStateUpdate);
@@ -183,6 +207,33 @@ export class VoiceAnchor {
     );
   }
 
+  #voiceChannelOptions(): VoiceChannelOption[] {
+    const afkChannelId = this.#guild.afkChannelId;
+    const botId = this.#client.user.id;
+    const options: VoiceChannelOption[] = [];
+    for (const channel of this.#guild.channels.cache.values()) {
+      if (channel.type !== ChannelType.GuildVoice || channel.id === afkChannelId) continue;
+      if (!channel.joinable && !channel.members.has(botId)) continue;
+      options.push({
+        id: channel.id,
+        humans: channel.members.filter((member) => !member.user.bot).size,
+        position: channel.position,
+      });
+    }
+    return options;
+  }
+
+  #pickChannel(): string {
+    return pickVoiceChannel(this.#voiceChannelOptions(), this.#channelId, this.#fallbackChannelId);
+  }
+
+  #followCrowd(): void {
+    if (this.#stopped || this.#timeoutTimer !== undefined) return;
+    if (this.#pickChannel() === this.#channelId) return;
+    this.#retryAttempts = 0;
+    this.#join();
+  }
+
   #activeTimeoutUntilMs(now: number): number | undefined {
     const liveUntilMs = this.#guild.members.me?.communicationDisabledUntilTimestamp;
     const untilMs =
@@ -198,15 +249,17 @@ export class VoiceAnchor {
     if (newState.guild.id !== this.#guild.id) return;
 
     if (newState.id !== this.#client.user.id) {
+      if (oldState.channelId === newState.channelId) return;
       if (
         oldState.channelId === this.#channelId &&
-        newState.channelId !== this.#channelId &&
         !this.#isAnchored() &&
         this.#timeoutTimer === undefined
       ) {
         this.#retryAttempts = 0;
         this.#join();
+        return;
       }
+      this.#followCrowd();
       return;
     }
 
@@ -235,9 +288,7 @@ export class VoiceAnchor {
       return;
     }
 
-    this.#log.info(
-      `voice state changed to ${newState.channelId ?? "disconnected"}; rejoining ${this.#channelId}`,
-    );
+    this.#log.info(`voice state changed to ${newState.channelId ?? "disconnected"}; rejoining`);
     this.#join();
   }
 
@@ -300,8 +351,10 @@ export class VoiceAnchor {
 
   #handleChannelUpdate(newChannel: DMChannel | NonThreadGuildBasedChannel): void {
     if (this.#stopped) return;
-    if (newChannel.id !== this.#channelId) return;
-    if (this.#isAnchored()) return;
+    if (newChannel.id !== this.#channelId || this.#isAnchored()) {
+      this.#followCrowd();
+      return;
+    }
 
     const now = this.#now();
     const untilMs = this.#activeTimeoutUntilMs(now);
@@ -340,7 +393,10 @@ export class VoiceAnchor {
     if (liveChannelId !== undefined) {
       this.#voiceChannelId = liveChannelId;
     }
-    if (this.#isAnchored()) return;
+    if (this.#isAnchored()) {
+      this.#followCrowd();
+      return;
+    }
 
     const now = this.#now();
     const untilMs = this.#activeTimeoutUntilMs(now);
@@ -394,7 +450,12 @@ export class VoiceAnchor {
       return;
     }
 
-    const connection = this.#joinFn();
+    const channelId = this.#pickChannel();
+    if (channelId !== this.#channelId) {
+      this.#log.info(`moving from ${this.#channelId} to busiest voice channel ${channelId}`);
+      this.#channelId = channelId;
+    }
+    const connection = this.#joinFn(channelId);
     if (connection !== this.#connection) {
       this.#destroyConnection(false);
       this.#connection = connection;
