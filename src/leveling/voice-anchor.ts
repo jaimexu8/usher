@@ -23,6 +23,13 @@ const DEFAULT_CONNECTING_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONCILE_INTERVAL_MS = 30_000;
 const DISCONNECT_RECOVERY_WAIT_MS = 3_000;
 
+type ServerVoiceState = Pick<VoiceState, "channelId" | "serverMute" | "serverDeaf">;
+
+export interface ServerVoiceReset {
+  readonly mute?: false;
+  readonly deaf?: false;
+}
+
 export interface VoiceAnchorDeps {
   readonly client: Client<true>;
   readonly guild: Guild;
@@ -30,6 +37,7 @@ export interface VoiceAnchorDeps {
   readonly log: Logger;
   readonly join?: () => VoiceConnection;
   readonly onConnection?: ((connection: VoiceConnection) => void) | undefined;
+  readonly resetServerVoice?: (reset: ServerVoiceReset) => Promise<void>;
   readonly fetchTimeoutUntilMs?: () => Promise<number | null>;
   readonly now?: () => number;
   readonly timeoutGraceMs?: number;
@@ -46,6 +54,7 @@ export class VoiceAnchor {
   readonly #log: Logger;
   readonly #joinFn: () => VoiceConnection;
   readonly #onConnection: ((connection: VoiceConnection) => void) | undefined;
+  readonly #resetServerVoice: (reset: ServerVoiceReset) => Promise<void>;
   readonly #fetchTimeoutUntilMs: (() => Promise<number | null>) | undefined;
   readonly #now: () => number;
   readonly #timeoutGraceMs: number;
@@ -84,6 +93,8 @@ export class VoiceAnchor {
   #retryTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
   #retryAttempts = 0;
+  #resettingServerVoice = false;
+  #pendingServerVoiceState: ServerVoiceState | undefined;
   #stopped = false;
 
   constructor(deps: VoiceAnchorDeps) {
@@ -102,6 +113,14 @@ export class VoiceAnchor {
           selfMute: false,
         }));
     this.#onConnection = deps.onConnection;
+    this.#resetServerVoice =
+      deps.resetServerVoice ??
+      (async (reset) => {
+        await this.#guild.members.edit(this.#client.user.id, {
+          ...reset,
+          reason: "Usher stays unmuted and undeafened",
+        });
+      });
     this.#fetchTimeoutUntilMs =
       deps.fetchTimeoutUntilMs ??
       (deps.join !== undefined
@@ -197,6 +216,7 @@ export class VoiceAnchor {
     }
 
     this.#voiceChannelId = newState.channelId;
+    this.#undoServerMuteAndDeafen(newState);
     if (newState.channelId === this.#channelId) {
       if (this.#isAnchored()) {
         this.#retryAttempts = 0;
@@ -219,6 +239,37 @@ export class VoiceAnchor {
       `voice state changed to ${newState.channelId ?? "disconnected"}; rejoining ${this.#channelId}`,
     );
     this.#join();
+  }
+
+  #undoServerMuteAndDeafen(state: ServerVoiceState): void {
+    if (this.#stopped) return;
+    if (this.#resettingServerVoice) {
+      this.#pendingServerVoiceState = state;
+      return;
+    }
+    if (state.channelId === null) return;
+    const reset: ServerVoiceReset = {
+      ...(state.serverMute === true && { mute: false }),
+      ...(state.serverDeaf === true && { deaf: false }),
+    };
+    if (reset.mute === undefined && reset.deaf === undefined) return;
+
+    const what = [reset.mute === false && "muted", reset.deaf === false && "deafened"]
+      .filter(Boolean)
+      .join(" and ");
+    this.#log.info(`server ${what}; undoing it`);
+    this.#resettingServerVoice = true;
+    void this.#resetServerVoice(reset)
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.#log.warn(`failed to undo server ${what}: ${detail}`);
+      })
+      .finally(() => {
+        this.#resettingServerVoice = false;
+        const pending = this.#pendingServerVoiceState;
+        this.#pendingServerVoiceState = undefined;
+        if (pending !== undefined) this.#undoServerMuteAndDeafen(pending);
+      });
   }
 
   #handleGuildMemberUpdate(newMember: GuildMember): void {

@@ -30,7 +30,7 @@ import {
 import { renderRankCard, renderWeeklyGraphic } from "../src/leveling/render.ts";
 import { LevelingService, eligibleVoiceUserIds } from "../src/leveling/service.ts";
 import { LevelingStore } from "../src/leveling/store.ts";
-import { VoiceAnchor } from "../src/leveling/voice-anchor.ts";
+import { VoiceAnchor, type ServerVoiceReset } from "../src/leveling/voice-anchor.ts";
 import type { Logger } from "../src/log.ts";
 
 const silentLog: Logger = {
@@ -939,6 +939,80 @@ describe("VoiceAnchor", () => {
     activeConn.emit(VoiceConnectionStatus.Destroyed);
     client.emit(Events.ShardResume, 0);
     assert.equal(joinCalls, 8);
+
+    anchor.stop();
+  });
+  it("undoes a server mute or deafen on itself right away and ignores other members", async () => {
+    const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
+    const guild = { id: "guild-1", members: { me: { voice: { channelId: "vc-target" } } } };
+    const fakeConn = Object.assign(new EventEmitter(), {
+      state: { status: VoiceConnectionStatus.Ready },
+      destroy: () => undefined,
+    });
+    const resets: ServerVoiceReset[] = [];
+    const settle: { resolve: () => void; reject: (error: Error) => void }[] = [];
+    const anchor = new VoiceAnchor({
+      client: client as unknown as Client<true>,
+      guild: guild as unknown as Guild,
+      channelId: "vc-target",
+      log: silentLog,
+      join: () => fakeConn as unknown as VoiceConnection,
+      resetServerVoice: (reset) => {
+        resets.push(reset);
+        return new Promise((resolve, reject) => {
+          settle.push({ resolve, reject });
+        });
+      },
+    });
+    const flush = async () => {
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    };
+    const voice = (
+      id: string,
+      serverMute: boolean,
+      serverDeaf: boolean,
+      channelId: string | null = "vc-target",
+    ) => ({
+      guild: { id: "guild-1" },
+      id,
+      channelId,
+      serverMute,
+      serverDeaf,
+    });
+
+    anchor.start();
+    client.emit(
+      Events.VoiceStateUpdate,
+      voice("user-2", false, false),
+      voice("user-2", true, true),
+    );
+    client.emit(
+      Events.VoiceStateUpdate,
+      voice("bot-1", false, false),
+      voice("bot-1", true, true, null),
+    );
+    assert.deepEqual(resets, []);
+
+    client.emit(Events.VoiceStateUpdate, voice("bot-1", false, false), voice("bot-1", true, false));
+    assert.deepEqual(resets, [{ mute: false }]);
+
+    client.emit(Events.VoiceStateUpdate, voice("bot-1", true, false), voice("bot-1", true, true));
+    assert.equal(resets.length, 1);
+    settle[0]?.resolve();
+    await flush();
+    assert.deepEqual(resets[1], { mute: false, deaf: false });
+
+    client.emit(Events.VoiceStateUpdate, voice("bot-1", true, true), voice("bot-1", false, false));
+    settle[1]?.resolve();
+    await flush();
+    assert.equal(resets.length, 2);
+
+    client.emit(Events.VoiceStateUpdate, voice("bot-1", false, false), voice("bot-1", false, true));
+    assert.deepEqual(resets[2], { deaf: false });
+    settle[2]?.reject(new Error("Missing Permissions"));
+    await flush();
+    client.emit(Events.VoiceStateUpdate, voice("bot-1", false, true), voice("bot-1", false, true));
+    assert.deepEqual(resets[3], { deaf: false });
 
     anchor.stop();
   });

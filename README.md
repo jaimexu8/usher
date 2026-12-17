@@ -71,7 +71,7 @@ npm run leveling:backfill -- --apply
 
 ### Voice Channel Sounds & Recording
 
-The bot stays in voice channel `1108254377564704868` 24/7 (`src/leveling/voice-anchor.ts`) and, while there:
+The bot stays in voice channel `1108254377564704868` 24/7 (`src/leveling/voice-anchor.ts`), undoes any server mute or server deafen on itself as soon as it happens, and, while there:
 
 - **Random sounds**: every 5 to 15 minutes (adjustable) it plays a random file from `sounds/` or any folder under it (`.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.flac`, `.webm`), never the same file twice in a row. It skips a turn when no non-bot member is in the channel or when random sounds are paused from the web UI. The directory is re-read each time, so files can be added or removed without a restart. Playback is loudness-normalized with ffmpeg (installed in the Docker image; install it yourself to run locally). Files in `sounds/` are gitignored.
 - **Voice clips**: Discord delivers each member's audio as a separate stream, so every member gets their own clips with no one else mixed in. A clip starts when a member speaks and ends after 1 second of silence (long speech is split every 5 minutes). Clips with under 0.5 seconds of speech are dropped, and bots are ignored. New clips are Ogg Opus files in `data/incoming/`, queued in SQLite (`voice_queue`).
@@ -101,6 +101,7 @@ Create an application in the Discord Developer Portal and turn on the **Server M
 - **Send Messages** in `#player-log` (and the admin log channel, if used)
 - **Manage Channels** on the counter voice channel (deny **Connect** for `@everyone`)
 - **Send Messages** in `#welcome`
+- **Connect**, **Speak**, **Mute Members**, and **Deafen Members** in the 24/7 voice channel (the last two let it undo a server mute or deafen)
 - **Manage Roles** and **Manage Nicknames**, with the bot's role above the join role and every role it should restore
 
 Turn off Discord's own join messages (Server Settings > Engagement > Send a random welcome message) so only the bot's welcome is posted.
@@ -224,7 +225,7 @@ src/
     store.ts            SQLite persistence for XP, weekly buckets, titles, and backfill state
     titles-file.ts      Loader/validator for repo-tracked default milestone titles
     titles.json         Repo-tracked default milestone titles (every 10 levels)
-    voice-anchor.ts     24/7 voice channel presence with immediate rejoin on disconnect or move
+    voice-anchor.ts     24/7 voice channel presence with immediate rejoin on disconnect or move, undoes server mute/deafen
   voice/
     soundboard.ts       Random sound playback from sounds/ every 5-15 minutes via ffmpeg
     recorder.ts         Per-member voice clips split on silence
