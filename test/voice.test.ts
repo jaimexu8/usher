@@ -14,7 +14,7 @@ import {
   type AudioResource,
   type VoiceConnection,
 } from "@discordjs/voice";
-import { Collection, Events, type Client, type Guild } from "discord.js";
+import { ChannelType, Collection, Events, type Client, type Guild } from "discord.js";
 import { VoiceAnchor } from "../src/leveling/voice-anchor.ts";
 import { silentLogger } from "../src/log.ts";
 import {
@@ -424,7 +424,20 @@ describe("VoiceAnchor onConnection", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
     const guild = {
       id: "guild-1",
-      channels: { cache: new Collection() },
+      channels: {
+        cache: new Collection([
+          [
+            "vc-target",
+            {
+              id: "vc-target",
+              type: ChannelType.GuildVoice,
+              position: 0,
+              joinable: true,
+              members: new Collection([["user-2", { user: { bot: false } }]]),
+            },
+          ],
+        ]),
+      },
       members: { me: { voice: { channelId: "vc-target" } } },
     };
     const fakeConn = Object.assign(new EventEmitter(), {
@@ -437,7 +450,6 @@ describe("VoiceAnchor onConnection", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLogger,
       join: () => fakeConn as unknown as VoiceConnection,
       onConnection: (connection) => seen.push(connection),

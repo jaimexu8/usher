@@ -7,6 +7,7 @@ import {
 import {
   ChannelType,
   Events,
+  GatewayOpcodes,
   type Client,
   type DMChannel,
   type Guild,
@@ -39,24 +40,23 @@ export interface VoiceChannelOption {
 
 export function pickVoiceChannel(
   options: readonly VoiceChannelOption[],
-  currentId: string,
-  fallbackId: string,
-): string {
+  currentId: string | null,
+): string | null {
   const most = Math.max(0, ...options.map((option) => option.humans));
+  if (most === 0) return null;
   const busiest = options
     .filter((option) => option.humans === most)
     .toSorted((a, b) => a.position - b.position);
   if (busiest.some((option) => option.id === currentId)) return currentId;
-  if (busiest.some((option) => option.id === fallbackId)) return fallbackId;
-  return busiest[0]?.id ?? currentId;
+  return busiest[0]?.id ?? null;
 }
 
 export interface VoiceAnchorDeps {
   readonly client: Client<true>;
   readonly guild: Guild;
-  readonly fallbackChannelId: string;
   readonly log: Logger;
   readonly join?: (channelId: string) => VoiceConnection;
+  readonly leave?: () => void;
   readonly onConnection?: ((connection: VoiceConnection) => void) | undefined;
   readonly resetServerVoice?: (reset: ServerVoiceReset) => Promise<void>;
   readonly fetchTimeoutUntilMs?: () => Promise<number | null>;
@@ -71,9 +71,9 @@ export interface VoiceAnchorDeps {
 export class VoiceAnchor {
   readonly #client: Client<true>;
   readonly #guild: Guild;
-  readonly #fallbackChannelId: string;
   readonly #log: Logger;
   readonly #joinFn: (channelId: string) => VoiceConnection;
+  readonly #leaveFn: () => void;
   readonly #onConnection: ((connection: VoiceConnection) => void) | undefined;
   readonly #resetServerVoice: (reset: ServerVoiceReset) => Promise<void>;
   readonly #fetchTimeoutUntilMs: (() => Promise<number | null>) | undefined;
@@ -107,7 +107,7 @@ export class VoiceAnchor {
   };
 
   #connection: VoiceConnection | undefined;
-  #channelId: string;
+  #channelId: string | null = null;
   #voiceChannelId: string | null = null;
   #timedOutUntilMs: number | null | undefined;
   #scheduledTimeoutUntilMs: number | undefined;
@@ -122,8 +122,6 @@ export class VoiceAnchor {
   constructor(deps: VoiceAnchorDeps) {
     this.#client = deps.client;
     this.#guild = deps.guild;
-    this.#fallbackChannelId = deps.fallbackChannelId;
-    this.#channelId = deps.fallbackChannelId;
     this.#log = deps.log;
     this.#joinFn =
       deps.join ??
@@ -135,6 +133,14 @@ export class VoiceAnchor {
           selfDeaf: false,
           selfMute: false,
         }));
+    this.#leaveFn =
+      deps.leave ??
+      (() => {
+        this.#guild.shard.send({
+          op: GatewayOpcodes.VoiceStateUpdate,
+          d: { guild_id: this.#guild.id, channel_id: null, self_mute: false, self_deaf: false },
+        });
+      });
     this.#onConnection = deps.onConnection;
     this.#resetServerVoice =
       deps.resetServerVoice ??
@@ -162,7 +168,7 @@ export class VoiceAnchor {
 
   start(): void {
     this.#voiceChannelId = this.#guild.members.me?.voice.channelId ?? null;
-    this.#channelId = this.#voiceChannelId ?? this.#fallbackChannelId;
+    this.#channelId = pickVoiceChannel(this.#voiceChannelOptions(), this.#voiceChannelId);
     this.#timedOutUntilMs = undefined;
 
     this.#client.on(Events.VoiceStateUpdate, this.#onVoiceStateUpdate);
@@ -201,6 +207,9 @@ export class VoiceAnchor {
   }
 
   #isAnchored(): boolean {
+    if (this.#channelId === null) {
+      return this.#voiceChannelId === null && this.#connection === undefined;
+    }
     return (
       this.#voiceChannelId === this.#channelId &&
       this.#connection?.state.status === VoiceConnectionStatus.Ready
@@ -223,8 +232,8 @@ export class VoiceAnchor {
     return options;
   }
 
-  #pickChannel(): string {
-    return pickVoiceChannel(this.#voiceChannelOptions(), this.#channelId, this.#fallbackChannelId);
+  #pickChannel(): string | null {
+    return pickVoiceChannel(this.#voiceChannelOptions(), this.#channelId);
   }
 
   #followCrowd(): void {
@@ -443,6 +452,13 @@ export class VoiceAnchor {
 
   #join(): void {
     if (this.#stopped) return;
+    const channelId = this.#pickChannel();
+    if (channelId === null) {
+      this.#channelId = null;
+      this.#leave();
+      return;
+    }
+
     const now = this.#now();
     const untilMs = this.#activeTimeoutUntilMs(now);
     if (untilMs !== undefined) {
@@ -450,9 +466,8 @@ export class VoiceAnchor {
       return;
     }
 
-    const channelId = this.#pickChannel();
     if (channelId !== this.#channelId) {
-      this.#log.info(`moving from ${this.#channelId} to busiest voice channel ${channelId}`);
+      this.#log.info(`joining busiest voice channel ${channelId}`);
       this.#channelId = channelId;
     }
     const connection = this.#joinFn(channelId);
@@ -468,6 +483,18 @@ export class VoiceAnchor {
       this.#clearRetryTimer();
     } else {
       this.#scheduleRetry();
+    }
+  }
+
+  #leave(): void {
+    this.#retryAttempts = 0;
+    this.#clearRetryTimer();
+    if (this.#connection !== undefined) {
+      this.#log.info("no one in voice; leaving");
+      this.#destroyConnection(true);
+    } else if (this.#voiceChannelId !== null) {
+      this.#log.info(`no one in voice; leaving ${this.#voiceChannelId}`);
+      this.#leaveFn();
     }
   }
 

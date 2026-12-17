@@ -97,7 +97,6 @@ export class LevelingService {
     this.#voiceAnchor = new VoiceAnchor({
       client: this.#client,
       guild: this.#guild,
-      fallbackChannelId: this.#config.fallbackVoiceChannelId,
       log: this.#log.child("voice-anchor"),
       onConnection: deps.onVoiceConnection,
     });

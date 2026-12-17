@@ -610,23 +610,36 @@ describe("all-time leaderboard formatting", () => {
 });
 
 describe("VoiceAnchor", () => {
-  const noChannels = { cache: new Collection() };
+  const occupiedChannels = {
+    cache: new Collection([
+      [
+        "vc-target",
+        {
+          id: "vc-target",
+          type: ChannelType.GuildVoice,
+          position: 0,
+          joinable: true,
+          members: new Collection([["user-9", { user: { bot: false } }]]),
+        },
+      ],
+    ]),
+  };
 
-  it("picks the channel with the most people, keeping the current one on ties", () => {
+  it("picks the channel with the most people, keeping the current one on ties, and none when empty", () => {
     const options = [
       { id: "vc-a", humans: 2, position: 0 },
       { id: "vc-b", humans: 3, position: 1 },
       { id: "vc-c", humans: 3, position: 2 },
     ];
-    assert.equal(pickVoiceChannel(options, "vc-a", "vc-a"), "vc-b");
-    assert.equal(pickVoiceChannel(options, "vc-c", "vc-a"), "vc-c");
+    assert.equal(pickVoiceChannel(options, "vc-a"), "vc-b");
+    assert.equal(pickVoiceChannel(options, null), "vc-b");
+    assert.equal(pickVoiceChannel(options, "vc-c"), "vc-c");
     const empty = options.map((option) => ({ ...option, humans: 0 }));
-    assert.equal(pickVoiceChannel(empty, "vc-c", "vc-a"), "vc-c");
-    assert.equal(pickVoiceChannel(empty, "vc-gone", "vc-a"), "vc-a");
-    assert.equal(pickVoiceChannel([], "vc-gone", "vc-a"), "vc-gone");
+    assert.equal(pickVoiceChannel(empty, "vc-c"), null);
+    assert.equal(pickVoiceChannel([], null), null);
   });
 
-  it("follows the busiest voice channel, ignoring the AFK channel, bots, and channels it cannot join, and returns when dragged away", () => {
+  it("follows the busiest voice channel, ignoring the AFK channel, bots, and channels it cannot join, and leaves when everyone is gone", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
     const occupants = new Map<string, Set<string>>();
     const bots = new Set(["bot-1", "other-bot-1", "other-bot-2"]);
@@ -661,26 +674,40 @@ describe("VoiceAnchor", () => {
         channel("stage", 4, true, ChannelType.GuildStageVoice),
       ].map((c) => [c.id, c]),
     );
-    const me = { voice: { channelId: null as string | null } };
+    occupants.get("vc-home")?.add("bot-1");
+    const me = { voice: { channelId: "vc-home" as string | null } };
     const guild = {
       id: "guild-1",
       afkChannelId: "vc-afk",
       channels: { cache: channels },
       members: { me },
     };
-    const fakeConn = Object.assign(new EventEmitter(), {
-      state: { status: VoiceConnectionStatus.Ready },
-      destroy: () => undefined,
-    });
+    const makeConn = () => {
+      const state: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
+      const conn = Object.assign(new EventEmitter(), {
+        state,
+        destroy: () => {
+          destroys += 1;
+          conn.state.status = VoiceConnectionStatus.Destroyed;
+        },
+      });
+      return conn;
+    };
+    let destroys = 0;
+    let leaves = 0;
+    let conn = makeConn();
     const joins: string[] = [];
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-home",
       log: silentLog,
       join: (channelId) => {
         joins.push(channelId);
-        return fakeConn as unknown as VoiceConnection;
+        if (conn.state.status === VoiceConnectionStatus.Destroyed) conn = makeConn();
+        return conn as unknown as VoiceConnection;
+      },
+      leave: () => {
+        leaves += 1;
       },
     });
     const move = (userId: string, from: string | null, to: string | null) => {
@@ -695,38 +722,48 @@ describe("VoiceAnchor", () => {
     };
 
     anchor.start();
-    assert.deepEqual(joins, ["vc-home"]);
-    move("bot-1", null, "vc-home");
-
-    move("user-1", null, "vc-a");
-    assert.deepEqual(joins, ["vc-home", "vc-a"]);
-    move("bot-1", "vc-home", "vc-a");
+    assert.deepEqual(joins, []);
+    assert.equal(leaves, 1);
+    move("bot-1", "vc-home", null);
+    assert.deepEqual(joins, []);
 
     for (const userId of ["user-2", "user-3"]) move(userId, null, "vc-afk");
     for (const userId of ["user-4", "user-5"]) move(userId, null, "vc-locked");
     for (const userId of ["user-6", "user-7"]) move(userId, null, "stage");
     move("other-bot-1", null, "vc-home");
-    move("other-bot-2", null, "vc-home");
-    assert.deepEqual(joins, ["vc-home", "vc-a"]);
+    assert.deepEqual(joins, []);
+
+    move("user-1", null, "vc-a");
+    assert.deepEqual(joins, ["vc-a"]);
+    move("bot-1", null, "vc-a");
 
     move("user-8", null, "vc-home");
-    assert.deepEqual(joins, ["vc-home", "vc-a"]);
+    move("other-bot-2", null, "vc-home");
+    assert.deepEqual(joins, ["vc-a"]);
 
     move("bot-1", "vc-a", "vc-home");
-    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a"]);
+    assert.deepEqual(joins, ["vc-a", "vc-a"]);
     move("bot-1", "vc-home", "vc-a");
 
     move("user-9", null, "vc-home");
-    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home"]);
+    assert.deepEqual(joins, ["vc-a", "vc-a", "vc-home"]);
     move("bot-1", "vc-a", "vc-home");
 
-    move("user-1", "vc-a", null);
     move("user-8", "vc-home", null);
+    assert.deepEqual(joins, ["vc-a", "vc-a", "vc-home"]);
     move("user-9", "vc-home", null);
-    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home"]);
+    assert.deepEqual(joins, ["vc-a", "vc-a", "vc-home", "vc-a"]);
+    move("bot-1", "vc-home", "vc-a");
 
-    move("bot-1", "vc-home", null);
-    assert.deepEqual(joins, ["vc-home", "vc-a", "vc-a", "vc-home", "vc-home"]);
+    assert.equal(destroys, 0);
+    move("user-1", "vc-a", null);
+    assert.equal(destroys, 1);
+    move("bot-1", "vc-a", null);
+    assert.deepEqual(joins, ["vc-a", "vc-a", "vc-home", "vc-a"]);
+    assert.equal(leaves, 1);
+
+    move("user-1", null, "vc-home");
+    assert.deepEqual(joins, ["vc-a", "vc-a", "vc-home", "vc-a", "vc-home"]);
 
     anchor.stop();
   });
@@ -735,7 +772,7 @@ describe("VoiceAnchor", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
     const guild = {
       id: "guild-1",
-      channels: noChannels,
+      channels: occupiedChannels,
       members: { me: { voice: { channelId: "vc-target" } } },
     };
 
@@ -752,7 +789,6 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLog,
       join: () => {
         joinCalls += 1;
@@ -810,7 +846,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: "vc-target" },
       communicationDisabledUntilTimestamp: null,
     };
-    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: occupiedChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
@@ -824,7 +860,6 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 100,
       retryBaseMs: 1_000,
@@ -892,7 +927,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: null },
       communicationDisabledUntilTimestamp: startMs + 600_000,
     };
-    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: occupiedChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     const connState: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
@@ -906,7 +941,6 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 50,
       join: () => {
@@ -960,7 +994,7 @@ describe("VoiceAnchor", () => {
       voice: { channelId: "vc-target" },
       communicationDisabledUntilTimestamp: null,
     };
-    const guild = { id: "guild-1", channels: noChannels, shardId: 0, members: { me } };
+    const guild = { id: "guild-1", channels: occupiedChannels, shardId: 0, members: { me } };
 
     let joinCalls = 0;
     let fetchCalls = 0;
@@ -986,7 +1020,6 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLog,
       timeoutGraceMs: 50,
       retryBaseMs: 1_000,
@@ -1075,7 +1108,7 @@ describe("VoiceAnchor", () => {
     const client = Object.assign(new EventEmitter(), { user: { id: "bot-1" } });
     const guild = {
       id: "guild-1",
-      channels: noChannels,
+      channels: occupiedChannels,
       members: { me: { voice: { channelId: "vc-target" } } },
     };
     const fakeConn = Object.assign(new EventEmitter(), {
@@ -1087,7 +1120,6 @@ describe("VoiceAnchor", () => {
     const anchor = new VoiceAnchor({
       client: client as unknown as Client<true>,
       guild: guild as unknown as Guild,
-      fallbackChannelId: "vc-target",
       log: silentLog,
       join: () => fakeConn as unknown as VoiceConnection,
       resetServerVoice: (reset) => {
@@ -1164,10 +1196,7 @@ describe("LevelingService schedule", () => {
       channels: { cache: new Collection() },
       members: {
         cache: new Collection(),
-        me: {
-          voice: { channelId: null },
-          communicationDisabledUntilTimestamp: lastSecondOfDec16 + 86_400_000,
-        },
+        me: { voice: { channelId: null } },
       },
     };
     const service = new LevelingService({
