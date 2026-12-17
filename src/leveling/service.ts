@@ -1,3 +1,4 @@
+import type { VoiceConnection } from "@discordjs/voice";
 import {
   AttachmentBuilder,
   ChannelType,
@@ -57,6 +58,7 @@ export interface LevelingServiceDeps {
   readonly store: LevelingStore;
   readonly config?: LevelingConfig;
   readonly log: Logger;
+  readonly onVoiceConnection?: ((connection: VoiceConnection) => void) | undefined;
 }
 
 export class LevelingService {
@@ -97,6 +99,7 @@ export class LevelingService {
       guild: this.#guild,
       channelId: this.#config.anchorVoiceChannelId,
       log: this.#log.child("voice-anchor"),
+      onConnection: deps.onVoiceConnection,
     });
   }
 

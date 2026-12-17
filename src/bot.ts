@@ -30,6 +30,10 @@ import { sendRconCommand } from "./mc/rcon.ts";
 import { RpcClient } from "./mc/rpc.ts";
 import { MinecraftServer, STOPPING, type Player, type ServerSnapshot } from "./mc/server.ts";
 import { Store } from "./store.ts";
+import { VoiceRecorder } from "./voice/recorder.ts";
+import { Transcriber } from "./voice/transcriber.ts";
+import { startVoiceControl } from "./voice/control-http.ts";
+import { Soundboard, readSoundboardSettings } from "./voice/soundboard.ts";
 
 const TOUCH_INTERVAL_MS = 60_000;
 
@@ -65,10 +69,14 @@ export class Bot {
   #playerLog: PlayerLog | undefined;
   readonly #memberships = new Map<string, Membership>();
   #leveling: LevelingService | undefined;
+  #soundboard: Soundboard | undefined;
+  #recorder: VoiceRecorder | undefined;
+  #transcriber: Transcriber | undefined;
   #presence: Coalescer<Presence> | undefined;
   #lagMonitor: LagMonitor | undefined;
   #deathLog: LogTailer | undefined;
   #alertHttp: HttpServer | undefined;
+  #voiceControl: HttpServer | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #shuttingDown = false;
 
@@ -237,19 +245,23 @@ export class Bot {
     this.#shuttingDown = true;
     clearInterval(this.#touchTimer);
     this.#touchTimer = undefined;
+    this.#soundboard?.stop();
+    await this.#recorder?.stop();
+    await this.#transcriber?.stop();
     this.#leveling?.stop();
     this.#lagMonitor?.stop();
     this.#deathLog?.stop();
-    const alertHttp = this.#alertHttp;
-    this.#alertHttp = undefined;
-    if (alertHttp !== undefined) {
+    for (const server of [this.#alertHttp, this.#voiceControl]) {
+      if (server === undefined) continue;
       await new Promise<void>((resolve, reject) => {
-        alertHttp.close((error) => {
+        server.close((error) => {
           if (error !== undefined) reject(error);
           else resolve();
         });
       });
     }
+    this.#alertHttp = undefined;
+    this.#voiceControl = undefined;
     this.#store.touch(this.#server.snapshot.players, Date.now());
     this.#rpc.stop();
     this.#counter?.dispose();
@@ -352,15 +364,71 @@ export class Bot {
         return;
       }
     }
+    const voiceGuild = guild;
+    const soundboard = new Soundboard({
+      dir: this.#config.soundsDir,
+      log: this.#log.child("sounds"),
+      hasListeners: () => {
+        const channel = voiceGuild.channels.cache.get(LEVELING_CONFIG.anchorVoiceChannelId);
+        return channel?.isVoiceBased() === true && channel.members.some((m) => !m.user.bot);
+      },
+      settings: () => readSoundboardSettings(this.#store),
+    });
+    const clips = this.#store.voice();
+    const transcriber =
+      this.#config.whisperUrl === undefined
+        ? undefined
+        : new Transcriber({
+            store: clips,
+            incomingDir: this.#config.incomingDir,
+            recordingsDir: this.#config.recordingsDir,
+            whisperUrl: this.#config.whisperUrl,
+            log: this.#log.child("transcriber"),
+          });
+    const recorder = new VoiceRecorder({
+      dir: this.#config.incomingDir,
+      log: this.#log.child("recorder"),
+      isBot: (userId) => client.users.cache.get(userId)?.bot ?? false,
+      username: (userId) => client.users.cache.get(userId)?.username ?? "unknown",
+      onClip: (clip) => {
+        const user = client.users.cache.get(clip.userId);
+        clips.queueClip(
+          {
+            ...clip,
+            username: user?.username ?? "unknown",
+            avatarUrl: user?.displayAvatarURL({ extension: "png", size: 128 }),
+          },
+          Date.now(),
+        );
+        transcriber?.notify();
+      },
+    });
+    this.#transcriber = transcriber;
+    this.#soundboard = soundboard;
+    this.#recorder = recorder;
     const service = new LevelingService({
       client,
       guild,
       store: this.#store.leveling(),
       config: LEVELING_CONFIG,
       log: this.#log.child(`leveling:${guild.id}`),
+      onVoiceConnection: (connection) => {
+        soundboard.attach(connection);
+        recorder.attach(connection.receiver);
+      },
     });
     await service.start();
     this.#leveling = service;
+    soundboard.start();
+    transcriber?.start();
+    if (this.#config.voiceControl !== undefined) {
+      this.#voiceControl = await startVoiceControl({
+        ...this.#config.voiceControl,
+        soundsDir: this.#config.soundsDir,
+        soundboard,
+        log: this.#log.child("voice-control"),
+      });
+    }
   }
 
   async #checkChannels(client: Client<true>): Promise<void> {

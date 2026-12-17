@@ -1,0 +1,23 @@
+# Dials frps on the GCP relay. The relay's Caddy terminates TLS for
+# usher.jaimexu.dev and forwards to frps, which routes by Host to web:8080.
+serverAddr = "mc.trapaholics.net"
+serverPort = 7000
+loginFailExit = false
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_AUTH_TOKEN }}"
+
+transport.tls.enable = true
+transport.tcpMux = false
+transport.dialServerKeepalive = 30
+
+log.to = "console"
+log.level = "info"
+
+[[proxies]]
+name = "usher-web"
+type = "http"
+localIP = "web"
+localPort = 8080
+customDomains = ["usher.jaimexu.dev"]
+requestHeaders.set.X-Forwarded-Proto = "https"

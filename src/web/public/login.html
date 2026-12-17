@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>usher · sign in</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script type="module" src="/static/login.js"></script>
+  </head>
+  <body class="login">
+    <form id="login-form" class="login-card">
+      <span class="brand">usher</span>
+      <label for="password">Password</label>
+      <input
+        id="password"
+        name="password"
+        type="password"
+        autocomplete="current-password"
+        required
+        autofocus
+      />
+      <button type="submit">Sign in</button>
+      <p class="error" id="login-error" role="alert" hidden></p>
+    </form>
+  </body>
+</html>

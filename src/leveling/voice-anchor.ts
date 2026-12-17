@@ -29,6 +29,7 @@ export interface VoiceAnchorDeps {
   readonly channelId: string;
   readonly log: Logger;
   readonly join?: () => VoiceConnection;
+  readonly onConnection?: ((connection: VoiceConnection) => void) | undefined;
   readonly fetchTimeoutUntilMs?: () => Promise<number | null>;
   readonly now?: () => number;
   readonly timeoutGraceMs?: number;
@@ -44,6 +45,7 @@ export class VoiceAnchor {
   readonly #channelId: string;
   readonly #log: Logger;
   readonly #joinFn: () => VoiceConnection;
+  readonly #onConnection: ((connection: VoiceConnection) => void) | undefined;
   readonly #fetchTimeoutUntilMs: (() => Promise<number | null>) | undefined;
   readonly #now: () => number;
   readonly #timeoutGraceMs: number;
@@ -99,6 +101,7 @@ export class VoiceAnchor {
           selfDeaf: false,
           selfMute: false,
         }));
+    this.#onConnection = deps.onConnection;
     this.#fetchTimeoutUntilMs =
       deps.fetchTimeoutUntilMs ??
       (deps.join !== undefined
@@ -345,6 +348,7 @@ export class VoiceAnchor {
       this.#destroyConnection(false);
       this.#connection = connection;
       this.#attachConnection(connection);
+      this.#onConnection?.(connection);
     }
 
     if (this.#isAnchored()) {

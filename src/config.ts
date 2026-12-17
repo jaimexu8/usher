@@ -1,8 +1,15 @@
+import { join } from "node:path";
 import { normalizeChannelName } from "./discord/channels.ts";
 import { DEFAULT_WELCOME_CHANNEL } from "./discord/members.ts";
 import { DEFAULT_PLAYER_LOG_CHANNEL } from "./discord/player-log.ts";
 
 export interface AlertHttpConfig {
+  host: string;
+  port: number;
+  token: string;
+}
+
+export interface VoiceControlConfig {
   host: string;
   port: number;
   token: string;
@@ -27,22 +34,27 @@ export interface Config {
   tpsCheckIntervalMs: number;
   tpsAlertCooldownMs: number;
   alertHttp: AlertHttpConfig | undefined;
+  voiceControl: VoiceControlConfig | undefined;
   serverName: string;
   javaAddress: string;
   bedrockAddress: string | undefined;
   dataDir: string;
+  soundsDir: string;
+  recordingsDir: string;
+  incomingDir: string;
+  whisperUrl: string | undefined;
 }
 
 export class ConfigError extends Error {}
 
-type Env = Readonly<Record<string, string | undefined>>;
+export type Env = Readonly<Record<string, string | undefined>>;
 
-function optional(env: Env, key: string): string | undefined {
+export function optional(env: Env, key: string): string | undefined {
   const value = env[key]?.trim();
   return value === "" ? undefined : value;
 }
 
-function required(env: Env, key: string): string {
+export function required(env: Env, key: string): string {
   const value = optional(env, key);
   if (value === undefined) throw new ConfigError(`${key} is not set`);
   return value;
@@ -64,12 +76,26 @@ function optionalId(env: Env, key: string): string | undefined {
   return value === undefined ? undefined : checkId(key, value);
 }
 
-function optionalNumber(env: Env, key: string, fallback: number, min: number, max: number): number {
+export function optionalNumber(
+  env: Env,
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   const raw = optional(env, key);
   if (raw === undefined) return fallback;
   const value = Number(raw);
   if (!Number.isFinite(value) || value < min || value > max) {
     throw new ConfigError(`${key} must be a number between ${min} and ${max}, got "${raw}"`);
+  }
+  return value;
+}
+
+export function optionalUrl(env: Env, key: string): string | undefined {
+  const value = optional(env, key);
+  if (value !== undefined && !URL.canParse(value)) {
+    throw new ConfigError(`${key} must be a URL, got "${value}"`);
   }
   return value;
 }
@@ -110,6 +136,12 @@ export function loadConfig(env: Env): Config {
   if (alertToken !== undefined && alertToken.length < 16) {
     throw new ConfigError("ALERT_TOKEN must be at least 16 characters");
   }
+  const voiceControlToken = optional(env, "VOICE_CONTROL_TOKEN");
+  if (voiceControlToken !== undefined && voiceControlToken.length < 16) {
+    throw new ConfigError("VOICE_CONTROL_TOKEN must be at least 16 characters");
+  }
+  const voiceControlPort = Math.trunc(optionalNumber(env, "VOICE_CONTROL_PORT", 1791, 1, 65535));
+  const dataDir = optional(env, "DATA_DIR") ?? "data";
   return {
     discordToken: required(env, "DISCORD_TOKEN"),
     guildId: requiredId(env, "DISCORD_GUILD_ID"),
@@ -135,9 +167,17 @@ export function loadConfig(env: Env): Config {
       alertToken === undefined
         ? undefined
         : { host: alertHttpHost, port: alertHttpPort, token: alertToken },
+    voiceControl:
+      voiceControlToken === undefined
+        ? undefined
+        : { host: "0.0.0.0", port: voiceControlPort, token: voiceControlToken },
     serverName: optional(env, "SERVER_NAME") ?? "Minecraft",
     javaAddress: required(env, "JAVA_ADDRESS"),
     bedrockAddress: optional(env, "BEDROCK_ADDRESS"),
-    dataDir: optional(env, "DATA_DIR") ?? "data",
+    dataDir,
+    soundsDir: optional(env, "SOUNDS_DIR") ?? "sounds",
+    recordingsDir: optional(env, "RECORDINGS_DIR") ?? join(dataDir, "recordings"),
+    incomingDir: optional(env, "INCOMING_DIR") ?? join(dataDir, "incoming"),
+    whisperUrl: optionalUrl(env, "WHISPER_URL"),
   };
 }

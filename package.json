@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts",
     "leveling:backfill": "node --env-file-if-exists=.env src/leveling/backfill.ts",
-    "typecheck": "tsc",
+    "typecheck": "tsc && tsc -p src/web/public",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -31,6 +31,7 @@
     "@types/pngjs": "6.0.5",
     "@types/ws": "8.18.2",
     "eslint": "9.39.5",
+    "globals": "16.5.0",
     "prettier": "3.10.1",
     "typescript": "6.0.3",
     "typescript-eslint": "8.74.0"

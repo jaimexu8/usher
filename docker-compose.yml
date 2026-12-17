@@ -14,8 +14,11 @@ services:
       DATA_DIR: /data
       SPARK_ACTIVITY_PATH: /spark/activity.json
       MC_LOG_PATH: /mclogs/latest.log
+      SOUNDS_DIR: /sounds
+      WHISPER_URL: http://whisper:8080
     volumes:
       - ./data:/data
+      - ./sounds:/sounds:ro
       - ${SPARK_DATA_DIR:-/home/jt/trapaholics/minecraft/plugins/spark}:/spark:ro
       - ${MC_LOGS_DIR:-/home/jt/trapaholics/minecraft/logs}:/mclogs:ro
     ports:
@@ -24,6 +27,80 @@ services:
     networks:
       mc:
         ipv4_address: 172.28.10.12
+      default:
+
+  # Web UI at https://usher.jaimexu.dev (via frpc -> GCP relay). Sound uploads
+  # land in ./sounds, where the bot picks them up on its next random play.
+  web:
+    image: usher:local
+    container_name: usher-web
+    command: ["node", "src/web/main.ts"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      DATA_DIR: /data
+      SOUNDS_DIR: /sounds
+      WEB_PASSWORD: ${WEB_PASSWORD:?set WEB_PASSWORD in .env}
+      # Bot's internal control API (play now, apply new timing). Not published.
+      VOICE_CONTROL_URL: http://usher:1791
+      VOICE_CONTROL_TOKEN: ${VOICE_CONTROL_TOKEN:?set VOICE_CONTROL_TOKEN in .env}
+    volumes:
+      - ./data:/data
+      - ./sounds:/sounds
+    tmpfs:
+      - /tmp:size=512m
+    depends_on:
+      - usher
+
+  # Speech-to-text for voice clips on the discrete GPU (RX 6650 XT / Navi 23)
+  # through Vulkan. Models in ./data/whisper: ggml-large-v3-turbo-q8_0.bin and the
+  # Silero VAD model ggml-silero-v5.1.2.bin, which skips non-speech so noise-only
+  # clips get an empty transcript instead of a hallucinated "Thank you."
+  whisper:
+    image: ghcr.io/ggml-org/whisper.cpp:main-vulkan@sha256:67dd3824504e087b41db712f74bbaa4fc671df0b38418f52971980246a9d0cba
+    container_name: usher-whisper
+    entrypoint: ["whisper-server"]
+    command:
+      - --model
+      - /models/ggml-large-v3-turbo-q8_0.bin
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --language
+      - en
+      - --suppress-nst
+      - --vad
+      - --vad-model
+      - /models/ggml-silero-v5.1.2.bin
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    group_add:
+      - "${RENDER_GID:-992}"
+    devices:
+      - source: /dev/dri/by-path/pci-0000:03:00.0-render
+        target: /dev/dri/renderD128
+        permissions: rwm
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./data/whisper:/models:ro
+
+  frpc:
+    image: fatedier/frpc:v0.72.0
+    container_name: usher-frpc
+    command: ["-c", "/etc/frp/frpc.toml"]
+    restart: unless-stopped
+    environment:
+      FRP_AUTH_TOKEN: ${FRP_AUTH_TOKEN:?set FRP_AUTH_TOKEN in .env}
+    volumes:
+      - ./deploy/frpc.toml:/etc/frp/frpc.toml:ro
+    depends_on:
+      - web
 
 networks:
   mc:

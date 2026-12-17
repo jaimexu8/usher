@@ -5,6 +5,7 @@ import type { MemberLedger, SavedMember } from "./discord/members.ts";
 import type { AnnouncementLedger, Announcements } from "./discord/player-log.ts";
 import { LevelingStore } from "./leveling/store.ts";
 import type { Player } from "./mc/server.ts";
+import { VoiceClipStore } from "./voice/store.ts";
 
 export interface PlayerStats {
   id: string;
@@ -94,11 +95,13 @@ function toStats(row: PlayerRow): PlayerStats {
 export class Store implements AnnouncementLedger, MemberLedger {
   readonly #db: DatabaseSync;
   #leveling: LevelingStore | undefined;
+  #voice: VoiceClipStore | undefined;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
     this.#db.exec("PRAGMA journal_mode = WAL");
+    this.#db.exec("PRAGMA busy_timeout = 5000");
     this.#db.exec(SCHEMA);
   }
 
@@ -109,6 +112,11 @@ export class Store implements AnnouncementLedger, MemberLedger {
   leveling(): LevelingStore {
     this.#leveling ??= new LevelingStore(this.#db);
     return this.#leveling;
+  }
+
+  voice(): VoiceClipStore {
+    this.#voice ??= new VoiceClipStore(this.#db);
+    return this.#voice;
   }
 
   #transaction(run: () => void): void {

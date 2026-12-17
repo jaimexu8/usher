@@ -69,6 +69,27 @@ npm run leveling:backfill -- --analyze --curve 0.5,20,100
 npm run leveling:backfill -- --apply
 ```
 
+### Voice Channel Sounds & Recording
+
+The bot stays in voice channel `1108254377564704868` 24/7 (`src/leveling/voice-anchor.ts`) and, while there:
+
+- **Random sounds**: every 5 to 15 minutes (adjustable) it plays a random file from `sounds/` or any folder under it (`.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.flac`, `.webm`), never the same file twice in a row. It skips a turn when no non-bot member is in the channel or when random sounds are paused from the web UI. The directory is re-read each time, so files can be added or removed without a restart. Playback is loudness-normalized with ffmpeg (installed in the Docker image; install it yourself to run locally). Files in `sounds/` are gitignored.
+- **Voice clips**: Discord delivers each member's audio as a separate stream, so every member gets their own clips with no one else mixed in. A clip starts when a member speaks and ends after 1 second of silence (long speech is split every 5 minutes). Clips with under 0.5 seconds of speech are dropped, and bots are ignored. New clips are Ogg Opus files in `data/incoming/`, queued in SQLite (`voice_queue`).
+- **Transcripts**: each queued clip is sent to the `whisper` service (whisper.cpp `large-v3-turbo` on the discrete GPU through Vulkan, with Silero voice activity detection). Clips with no speech are deleted. The rest are trimmed to the speech whisper found (keeping 0.4s before and 0.6s after, so fan noise before someone talks is cut), moved to `data/recordings/<username>-<user id>/<UTC timestamp>.ogg`, and only then listed in `voice_clips` and on the site. The queue survives restarts, so nothing is lost while whisper is down.
+
+### Web UI (`usher.jaimexu.dev`)
+
+The `web` service (`src/web/`) is a small password-protected site, reachable from anywhere through the GCP relay:
+
+- **Sounds**: drag and drop audio files (up to 25 MB, checked with ffprobe) into `sounds/`. The bot picks them up on its next random play. Play, rename, edit, or delete any sound, including those in `sounds/recorded/`. The random sounds card pauses or resumes them and sets how often they play (every N to M minutes, 1 to 1440). Settings live in SQLite; the bot reads them before each play, and the site tells the bot to reschedule right away when the interval changes. **Play in voice** on any sound plays it in the channel immediately (even while random sounds are paused), and **Stop sound in voice** cuts it off. Both go through the bot's control API (`src/voice/control-http.ts`, port 1791 on the compose network only, Bearer `VOICE_CONTROL_TOKEN`).
+- **Recordings**: every clip with the member's avatar, username, time, duration, and transcript. Filter by member, play, edit, delete (removes the file), or **Add to sounds**, which copies the clip to `sounds/recorded/` as `username - dd-mm-yy HH.MM - <short transcript...>.ogg` (times in America/New_York; `/` and `:` are not allowed in file names, so the date uses `-` and the time uses `.`).
+- **Favorites**: the star on any sound or recording pins it to the top of its list. Sound favorites are stored by path in `sound_favorites` and follow renames; recording favorites are a column on `voice_clips`.
+- **Editing**: the editor trims a clip or sound in place (drag the handles on the waveform, or type start and end times; Enter saves). Background noise removal uses DeepFilterNet 3 (`deep-filter`, a neural speech enhancer built into the image): Reduce caps suppression at 18 dB so voices stay natural, Strong removes as much as it can and adds a post-filter. It separates speech from fans, keyboards, and hiss well, but it keeps other people's voices, and a loud electrical hum can garble Strong. Files longer than 15 minutes can't be denoised. A speech clarity chain (high-pass, presence EQ, compression) is also available. Preview renders the result to `/tmp` so you can hear it before saving; saving re-encodes the file in its own format.
+
+Sign-in uses `WEB_PASSWORD` from `.env`. The session cookie lasts 30 days and is signed with a key derived from the password, so changing the password signs everyone out. Ten failed sign-ins from one IP lock it out for 15 minutes.
+
+Request path: browser → Caddy on the GCP relay (TLS for `usher.jaimexu.dev`, in `~/omnigent/deploy/docker/Caddyfile` on the VM) → frps vhost port 8080 → `usher-frpc` (`deploy/frpc.toml`) → `web:8080`. DNS is a Porkbun A record `usher.jaimexu.dev → 35.208.35.157`.
+
 ## Setup
 
 ### Discord Bot Permissions
@@ -144,6 +165,16 @@ The bot posts `content` to the admin log channel. trapaholics backup scripts use
 docker compose up -d --build
 ```
 
+Services: `usher` (the bot), `web` (the site), `whisper` (transcription), and `frpc` (tunnel to the GCP relay). Before the first start, download the whisper models into `data/whisper/`:
+
+```bash
+mkdir -p data/whisper && cd data/whisper
+curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+curl -LO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+```
+
+`whisper` uses the GPU at PCI `0000:03:00.0` (the RX 6650 XT, not the integrated 680M) and needs `RENDER_GID` to match `stat -c %g /dev/dri/renderD128` (defaults to 992).
+
 ### Running Locally
 
 Requires **Node.js >= 24** (for native TypeScript execution and `node:sqlite`):
@@ -194,6 +225,22 @@ src/
     titles-file.ts      Loader/validator for repo-tracked default milestone titles
     titles.json         Repo-tracked default milestone titles (every 10 levels)
     voice-anchor.ts     24/7 voice channel presence with immediate rejoin on disconnect or move
+  voice/
+    soundboard.ts       Random sound playback from sounds/ every 5-15 minutes via ffmpeg
+    recorder.ts         Per-member voice clips split on silence
+    ogg-opus.ts         Ogg Opus muxer for received Opus packets
+    store.ts            SQLite index of clips, transcripts, and members
+    transcriber.ts      Queue worker that sends clips to the whisper.cpp server
+    naming.ts           Transcript cleanup and recorded-sound file names
+  web/
+    main.ts             Web UI entrypoint (docker compose service "web")
+    server.ts           HTTP routes, auth gate, and audio streaming with ranges
+    auth.ts             Password check, signed session cookie, login rate limit
+    sounds.ts           sounds/ listing, uploads, copies, and deletes
+    config.ts           Web environment variables
+    public/             Static UI (HTML, CSS, JSDoc-typed JS checked by tsc)
+deploy/
+  frpc.toml             Tunnel from the web service to the GCP relay
   mc/
     rpc.ts              JSON-RPC 2.0 WebSocket client with reconnect/backoff
     server.ts           Minecraft server state sync and event emitter

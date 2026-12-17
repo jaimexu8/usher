@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>usher</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script type="module" src="/static/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <span class="brand">usher</span>
+      <nav class="tabs" role="tablist">
+        <button role="tab" data-tab="sounds" aria-selected="true">Sounds</button>
+        <button role="tab" data-tab="recordings" aria-selected="false">Recordings</button>
+      </nav>
+      <button class="ghost" id="logout" type="button">Sign out</button>
+    </header>
+
+    <main>
+      <section id="tab-sounds" class="panel" role="tabpanel">
+        <div class="soundboard">
+          <div class="soundboard-main">
+            <div class="soundboard-text">
+              <strong id="soundboard-label">Random sounds</strong>
+              <span class="meta" id="soundboard-status"></span>
+            </div>
+            <button
+              type="button"
+              class="switch"
+              id="soundboard-toggle"
+              role="switch"
+              aria-checked="false"
+              aria-labelledby="soundboard-label"
+              disabled
+            ></button>
+          </div>
+          <div class="soundboard-controls">
+            <label for="interval-min">Every</label>
+            <input
+              id="interval-min"
+              type="number"
+              min="1"
+              max="1440"
+              step="1"
+              inputmode="numeric"
+            />
+            <label for="interval-max">to</label>
+            <input
+              id="interval-max"
+              type="number"
+              min="1"
+              max="1440"
+              step="1"
+              inputmode="numeric"
+            />
+            <span>minutes</span>
+            <span class="spacer"></span>
+            <button type="button" class="pill voice-only" id="voice-stop">
+              Stop sound in voice
+            </button>
+          </div>
+        </div>
+        <label class="dropzone" id="dropzone">
+          <input
+            id="file-input"
+            type="file"
+            accept="audio/*,.mp3,.wav,.ogg,.opus,.m4a,.aac,.flac,.webm"
+            multiple
+            hidden
+          />
+          <strong>Drop audio files here</strong>
+          <span
+            >or click to choose. mp3, wav, ogg, opus, m4a, aac, flac, webm up to 25 MB. The bot can
+            play them right away.</span
+          >
+        </label>
+        <ul class="uploads" id="uploads"></ul>
+
+        <div id="sound-lists">
+          <div class="section-head">
+            <h2>Uploaded</h2>
+            <span class="count" id="uploaded-count"></span>
+          </div>
+          <ul class="rows" id="uploaded-list"></ul>
+
+          <div class="section-head">
+            <h2>From recordings</h2>
+            <span class="count" id="recorded-count"></span>
+          </div>
+          <ul class="rows" id="recorded-list"></ul>
+        </div>
+        <p class="hint">Click to select, Ctrl or Cmd click to add, Shift click for a range.</p>
+        <div class="selection-bar" id="sounds-selection" hidden>
+          <span class="selection-count"></span>
+          <button type="button" data-action="all">Select all</button>
+          <button type="button" data-action="delete" class="danger">Delete</button>
+          <button type="button" data-action="clear">Cancel</button>
+        </div>
+      </section>
+
+      <section id="tab-recordings" class="panel" role="tabpanel" hidden>
+        <div class="users" id="user-filter"></div>
+        <ul class="clips" id="clip-list"></ul>
+        <button class="more" id="load-more" type="button" hidden>Load more</button>
+        <p class="hint">Click to select, Ctrl or Cmd click to add, Shift click for a range.</p>
+        <div class="selection-bar" id="clips-selection" hidden>
+          <span class="selection-count"></span>
+          <button type="button" data-action="all">Select all</button>
+          <button type="button" data-action="delete" class="danger">Delete</button>
+          <button type="button" data-action="clear">Cancel</button>
+        </div>
+      </section>
+    </main>
+
+    <dialog class="editor" id="editor" aria-labelledby="editor-title">
+      <form class="editor-body" id="editor-form">
+        <div class="editor-head">
+          <h2 id="editor-title">Edit</h2>
+          <span class="meta" id="editor-subtitle"></span>
+        </div>
+        <label class="field" id="editor-name-field">
+          <span>Name</span>
+          <input id="editor-name" type="text" maxlength="180" autocomplete="off" />
+        </label>
+        <div class="editor-wave">
+          <canvas
+            id="editor-canvas"
+            role="img"
+            aria-label="Waveform. Drag the handles to choose what to keep."
+          ></canvas>
+        </div>
+        <div class="editor-times">
+          <label class="field small">
+            <span>Start (s)</span>
+            <input id="editor-start" type="number" step="0.1" min="0" inputmode="decimal" />
+          </label>
+          <span class="meta" id="editor-length"></span>
+          <label class="field small">
+            <span>End (s)</span>
+            <input id="editor-end" type="number" step="0.1" min="0" inputmode="decimal" />
+          </label>
+        </div>
+        <div class="editor-filters">
+          <div class="filter-row" role="radiogroup" aria-labelledby="noise-label">
+            <span id="noise-label">Background noise</span>
+            <div class="segmented">
+              <label><input type="radio" name="noise" value="off" checked /><span>Off</span></label>
+              <label><input type="radio" name="noise" value="light" /><span>Reduce</span></label>
+              <label><input type="radio" name="noise" value="strong" /><span>Strong</span></label>
+            </div>
+          </div>
+          <label class="filter-row">
+            <span>Clearer speech</span>
+            <input type="checkbox" id="editor-clarity" class="toggle" />
+          </label>
+        </div>
+        <div class="editor-actions">
+          <button type="button" class="pill" id="editor-play" autofocus></button>
+          <span class="spacer"></span>
+          <button type="button" class="ghost" id="editor-cancel">Cancel</button>
+          <button type="submit" class="primary" id="editor-save">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>
