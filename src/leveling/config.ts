@@ -45,7 +45,7 @@ export const LEVELING_CONFIG: LevelingConfig = {
   voiceTickMs: 60_000,
   weeklyTimeZone: "America/New_York",
   dailyPostHour: 0,
-  dailyPostMinute: 30,
+  dailyPostMinute: 0,
   weeklyPostDay: 0,
   weeklyPostHour: 12,
   weeklyTopCount: 5,

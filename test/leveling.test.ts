@@ -1151,6 +1151,50 @@ describe("VoiceAnchor", () => {
   });
 });
 
+describe("LevelingService schedule", () => {
+  it("runs the daily recap at exactly 12:00 AM New York time", async (t) => {
+    const lastSecondOfDec16 = Date.parse("2026-12-17T04:59:30.400Z");
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: lastSecondOfDec16 });
+    const store = makeStore();
+    const fakeGuild = {
+      id: LEVELING_CONFIG.guildId,
+      shardId: 0,
+      afkChannelId: null,
+      commands: { set: () => Promise.resolve() },
+      channels: { cache: new Collection() },
+      members: {
+        cache: new Collection(),
+        me: {
+          voice: { channelId: null },
+          communicationDisabledUntilTimestamp: lastSecondOfDec16 + 86_400_000,
+        },
+      },
+    };
+    const service = new LevelingService({
+      client: Object.assign(new EventEmitter(), {
+        user: { id: "bot-1" },
+      }) as unknown as Client<true>,
+      guild: fakeGuild as unknown as Guild,
+      store,
+      log: silentLog,
+    });
+    const flush = async () => {
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    };
+
+    await service.start();
+    t.mock.timers.tick(29_599);
+    await flush();
+    assert.equal(store.hasPostedDaily(LEVELING_CONFIG.guildId, "2026-12-16"), false);
+
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(store.hasPostedDaily(LEVELING_CONFIG.guildId, "2026-12-16"), true);
+
+    service.stop();
+  });
+});
+
 describe("LevelingService announcements", () => {
   it("routes level-ups and milestones to fixed channels without pinging users", async () => {
     const sent: {

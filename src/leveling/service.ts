@@ -34,7 +34,7 @@ import type { LevelingStore } from "./store.ts";
 import { loadDefaultTitles } from "./titles-file.ts";
 import { VoiceAnchor } from "./voice-anchor.ts";
 
-const WEEKLY_CHECK_INTERVAL_MS = 60_000;
+const RECAP_CHECK_INTERVAL_MS = 60_000;
 
 export interface VoiceMemberState {
   readonly id: string;
@@ -139,19 +139,25 @@ export class LevelingService {
       this.#tickVoice();
     }, this.#config.voiceTickMs);
 
-    this.#recapTimer = setInterval(() => {
+    this.#scheduleRecapCheck();
+  }
+
+  #scheduleRecapCheck(): void {
+    const delayMs = RECAP_CHECK_INTERVAL_MS - (Date.now() % RECAP_CHECK_INTERVAL_MS);
+    this.#recapTimer = setTimeout(() => {
       if (this.#stopped) return;
+      this.#scheduleRecapCheck();
       void this.#checkScheduledPosts().catch((error: unknown) => {
         this.#log.error("scheduled recap check failed", error);
       });
-    }, WEEKLY_CHECK_INTERVAL_MS);
+    }, delayMs);
   }
 
   stop(): void {
     this.#stopped = true;
     this.#voiceAnchor.stop();
     clearInterval(this.#voiceTimer);
-    clearInterval(this.#recapTimer);
+    clearTimeout(this.#recapTimer);
   }
 
   #onMessage(message: Message): void {
