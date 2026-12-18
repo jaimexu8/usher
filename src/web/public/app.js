@@ -8,6 +8,15 @@
  * @typedef {{ userId: string, username: string, avatarUrl?: string, clipCount: number }} VoiceUser
  * @typedef {"off" | "light" | "strong"} NoiseLevel
  * @typedef {{ startMs: number, endMs: number, noise: NoiseLevel, clarity: boolean }} EditSpec
+ * @typedef {"play" | "add" | "remove"} MemberAction
+ * @typedef {{ free: boolean, cost: number, paidToday: number,
+ *   freeEveryMs: number | null, nextFreeAtMs: number | null }} PlayAllowance
+ * @typedef {{ free: boolean, cost: number, paidToday: number,
+ *   freePerDay: number, freeLeftToday: number }} QuotaAllowance
+ * @typedef {{ level: number, topLevel: number, xp: number, gold: number, xpToNextGold: number,
+ *   play: PlayAllowance, add: QuotaAllowance, remove: QuotaAllowance }} MemberStatus
+ * @typedef {{ user: { id: string, username: string, avatarUrl: string | null }, owner: boolean,
+ *   status: MemberStatus | null }} Me
  */
 
 const ICONS = {
@@ -537,10 +546,11 @@ function createSelection(options) {
 
   container.addEventListener("mousedown", (event) => {
     const target = /** @type {Element} */ (event.target);
-    if (event.shiftKey && target.closest("[data-key]") !== null) event.preventDefault();
+    if (isOwner && event.shiftKey && target.closest("[data-key]") !== null) event.preventDefault();
   });
 
   container.addEventListener("click", (event) => {
+    if (!isOwner) return;
     const target = /** @type {Element} */ (event.target);
     const item = target.closest("[data-key]");
     if (item === null) return;
@@ -666,6 +676,128 @@ byId("logout").addEventListener("click", () => {
   });
 });
 
+/* ---------- Account and allowance ---------- */
+
+let isOwner = false;
+/** @type {string | undefined} */
+let myId;
+/** @type {MemberStatus | null} */
+let memberStatus = null;
+
+/** @param {number} ms */
+function formatWait(ms) {
+  const minutes = Math.max(1, Math.ceil(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
+}
+
+/**
+ * @param {string} value
+ * @param {string[]} meta
+ */
+function allowanceParts(value, meta) {
+  return [
+    h("span", {}, value),
+    ...(meta.length === 0 ? [] : [h("span", { class: "allow-meta" }, meta.join(" · "))]),
+  ];
+}
+
+/** @param {PlayAllowance} play */
+function playAllowance(play) {
+  if (play.freeEveryMs === null) {
+    return allowanceParts(`${play.cost} gold`, ["No free plays at your level"]);
+  }
+  const every = `1 free every ${formatWait(play.freeEveryMs)}`;
+  if (play.free) return allowanceParts("Free now", [every]);
+  const wait = formatWait((play.nextFreeAtMs ?? Date.now()) - Date.now());
+  return allowanceParts(`${play.cost} gold now`, [`free again in ${wait}`, every]);
+}
+
+/**
+ * @param {QuotaAllowance} quota
+ * @param {string[]} extra
+ */
+function quotaAllowance(quota, extra) {
+  if (quota.freePerDay === 0) {
+    return allowanceParts(`${quota.cost} gold`, ["No free ones at your level", ...extra]);
+  }
+  if (quota.free) {
+    return allowanceParts(`${quota.freeLeftToday} of ${quota.freePerDay} free left today`, extra);
+  }
+  return allowanceParts(`${quota.cost} gold`, [
+    `all ${quota.freePerDay} free used today`,
+    ...extra,
+  ]);
+}
+
+function renderWallet() {
+  const status = memberStatus;
+  byId("wallet").hidden = status === null;
+  if (status === null) return;
+  byId("wallet-gold").textContent = `${Math.max(0, status.gold)} gold`;
+  byId("wallet-level").textContent = `Level ${status.level}`;
+  byId("wallet-next").textContent = `${status.xpToNextGold} XP to the next gold`;
+  byId("allow-play").replaceChildren(...playAllowance(status.play));
+  byId("allow-add").replaceChildren(...quotaAllowance(status.add, []));
+  byId("allow-remove").replaceChildren(
+    ...quotaAllowance(status.remove, ["your own are always free"]),
+  );
+}
+
+async function loadMe() {
+  const me = /** @type {Me} */ (await api("/api/me"));
+  isOwner = me.owner;
+  myId = me.user.id;
+  memberStatus = me.status;
+  document.body.classList.toggle("owner", me.owner);
+  byId("me").replaceChildren(
+    avatar(me.user.avatarUrl, me.user.username),
+    h("span", { class: "me-name" }, me.user.username),
+  );
+  renderWallet();
+}
+
+function refreshMe() {
+  if (isOwner) return;
+  loadMe().catch((/** @type {unknown} */ error) => {
+    toast(`Could not refresh your gold: ${errorMessage(error)}`);
+  });
+}
+
+window.setInterval(() => {
+  const play = memberStatus?.play;
+  if (play === undefined || play.free || play.nextFreeAtMs === null) return;
+  if (Date.now() >= play.nextFreeAtMs) refreshMe();
+  else renderWallet();
+}, 15_000);
+
+/**
+ * Checks a member can pay for an action and asks before spending gold.
+ * @param {MemberAction} action
+ * @param {string} what
+ */
+function confirmSpend(action, what) {
+  const status = memberStatus;
+  if (isOwner || status === null || status[action].free) return true;
+  const { cost } = status[action];
+  if (cost > status.gold) {
+    toast(`That costs ${cost} gold and you have ${Math.max(0, status.gold)}`);
+    return false;
+  }
+  return confirm(`${what} for ${cost} gold? You have ${status.gold}.`);
+}
+
+/** @param {unknown} body */
+function paidNote(body) {
+  const cost =
+    typeof body === "object" && body !== null && "cost" in body && typeof body.cost === "number"
+      ? body.cost
+      : 0;
+  return cost > 0 ? ` for ${cost} gold` : "";
+}
+
 /* ---------- Sounds ---------- */
 
 const soundSelection = createSelection({
@@ -689,6 +821,47 @@ function soundSrc(path) {
 
 /** @param {Sound} sound */
 function soundRow(sound) {
+  const voice = iconButton("voice", `Play ${sound.name} in voice`, "icon voice-only");
+  const row = h("li", { class: "row", "data-key": sound.path });
+  const { button, wave } = trackControls(row, {
+    src: soundSrc(sound.path),
+    durationMs: sound.durationMs ?? 0,
+    peaks: null,
+    peaksUrl: `/api/sounds/peaks?path=${encodeURIComponent(sound.path)}`,
+  });
+  const main = h(
+    "div",
+    { class: "row-main" },
+    h(
+      "div",
+      { class: "row-top" },
+      h("span", { class: "row-name", title: sound.name }, sound.name),
+      h("span", { class: "meta" }, formatSize(sound.sizeBytes)),
+    ),
+    wave,
+  );
+  voice.addEventListener("click", () => {
+    if (!confirmSpend("play", `Play "${sound.name}" in voice`)) return;
+    voice.disabled = true;
+    postJson("/api/soundboard/play", { path: sound.path })
+      .then(
+        (body) => {
+          toast(`Playing ${sound.name} in voice${paidNote(body)}`);
+        },
+        (/** @type {unknown} */ error) => {
+          toast(errorMessage(error));
+        },
+      )
+      .finally(() => {
+        voice.disabled = false;
+        refreshMe();
+      });
+  });
+  if (!isOwner) {
+    row.append(button, main, voice);
+    return row;
+  }
+
   const star = starButton(sound.favorite, sound.name, async (favorite) => {
     await api("/api/sounds/favorite", {
       method: "PUT",
@@ -697,50 +870,9 @@ function soundRow(sound) {
     });
     await loadSounds();
   });
-  const voice = iconButton("voice", `Play ${sound.name} in voice`, "icon voice-only");
   const edit = iconButton("edit", `Edit ${sound.name}`);
   const remove = iconButton("trash", `Delete ${sound.name}`, "icon danger");
-  const row = h("li", { class: "row", "data-key": sound.path });
-  const { button, wave } = trackControls(row, {
-    src: soundSrc(sound.path),
-    durationMs: sound.durationMs ?? 0,
-    peaks: null,
-    peaksUrl: `/api/sounds/peaks?path=${encodeURIComponent(sound.path)}`,
-  });
-  row.append(
-    selectBox(`Select ${sound.name}`),
-    button,
-    h(
-      "div",
-      { class: "row-main" },
-      h(
-        "div",
-        { class: "row-top" },
-        h("span", { class: "row-name", title: sound.name }, sound.name),
-        h("span", { class: "meta" }, formatSize(sound.sizeBytes)),
-      ),
-      wave,
-    ),
-    star,
-    voice,
-    edit,
-    remove,
-  );
-  voice.addEventListener("click", () => {
-    voice.disabled = true;
-    postJson("/api/soundboard/play", { path: sound.path })
-      .then(
-        () => {
-          toast(`Playing ${sound.name} in voice`);
-        },
-        (/** @type {unknown} */ error) => {
-          toast(errorMessage(error));
-        },
-      )
-      .finally(() => {
-        voice.disabled = false;
-      });
-  });
+  row.append(selectBox(`Select ${sound.name}`), button, main, star, voice, edit, remove);
   edit.addEventListener("click", () => {
     openEditor({
       title: "Edit sound",
@@ -1071,27 +1203,80 @@ function clipCard(clip) {
     add.classList.toggle("done", added);
   };
   setAdded(clip.soundFile !== null);
+  const remove = iconButton("trash", "Delete recording", "icon danger");
   add.addEventListener("click", () => {
+    if (!confirmSpend("add", "Add this recording to sounds")) return;
     add.disabled = true;
-    void api(`/api/recordings/${clip.id}/sound`, { method: "POST" }).then(
-      (body) => {
-        setAdded(true);
-        toast(`Added as ${/** @type {{ path: string }} */ (body).path.replace(/^recorded\//, "")}`);
-      },
-      (/** @type {unknown} */ error) => {
-        add.disabled = false;
-        toast(errorMessage(error));
-      },
-    );
+    void api(`/api/recordings/${clip.id}/sound`, { method: "POST" })
+      .then(
+        (body) => {
+          setAdded(true);
+          if (!isOwner) remove.remove();
+          const name = /** @type {{ path: string }} */ (body).path.replace(/^recorded\//, "");
+          toast(`Added as ${name}${paidNote(body)}`);
+        },
+        (/** @type {unknown} */ error) => {
+          add.disabled = false;
+          toast(errorMessage(error));
+        },
+      )
+      .finally(refreshMe);
   });
 
-  const edit = iconButton("edit", "Edit recording");
-  const remove = iconButton("trash", "Delete recording", "icon danger");
   const card = h("li", {
     class: "clip",
     "data-key": String(clip.id),
     ...(clip.favorite ? { "data-favorite": "" } : {}),
   });
+  const { button, wave } = trackControls(card, {
+    src: clipSrc(clip.id),
+    durationMs: clip.durationMs,
+    peaks: clip.peaks,
+    peaksUrl: `/api/recordings/${clip.id}/peaks`,
+  });
+  remove.addEventListener("click", () => {
+    if (!confirmRemove(clip)) return;
+    stopIfPlaying(clipSrc(clip.id));
+    void api(`/api/recordings/${clip.id}`, { method: "DELETE" })
+      .then(
+        (body) => {
+          card.remove();
+          clipSelection.refresh();
+          void loadUsers();
+          if (!isOwner) toast(`Deleted${paidNote(body)}`);
+        },
+        (/** @type {unknown} */ error) => {
+          toast(errorMessage(error));
+        },
+      )
+      .finally(refreshMe);
+  });
+  const header = h(
+    "div",
+    { class: "clip-head" },
+    h("span", { class: "username" }, clip.username),
+    h(
+      "time",
+      { datetime: new Date(clip.startedAtMs).toISOString() },
+      timeFormat.format(clip.startedAtMs),
+    ),
+  );
+  if (!isOwner) {
+    const controls = clip.soundFile === null ? [button, wave, add, remove] : [button, wave, add];
+    card.append(
+      avatar(clip.avatarUrl, clip.username),
+      h(
+        "div",
+        { class: "clip-main" },
+        header,
+        transcriptView(clip),
+        h("div", { class: "player" }, ...controls),
+      ),
+    );
+    return card;
+  }
+
+  const edit = iconButton("edit", "Edit recording");
   const star = starButton(clip.favorite, "this recording", async (favorite) => {
     await api(`/api/recordings/${clip.id}/favorite`, {
       method: "PUT",
@@ -1101,28 +1286,13 @@ function clipCard(clip) {
     card.toggleAttribute("data-favorite", favorite);
     placeClipCard(card);
   });
-  const { button, wave } = trackControls(card, {
-    src: clipSrc(clip.id),
-    durationMs: clip.durationMs,
-    peaks: clip.peaks,
-    peaksUrl: `/api/recordings/${clip.id}/peaks`,
-  });
   card.append(
     selectBox(`Select recording of ${clip.username}`),
     avatar(clip.avatarUrl, clip.username),
     h(
       "div",
       { class: "clip-main" },
-      h(
-        "div",
-        { class: "clip-head" },
-        h("span", { class: "username" }, clip.username),
-        h(
-          "time",
-          { datetime: new Date(clip.startedAtMs).toISOString() },
-          timeFormat.format(clip.startedAtMs),
-        ),
-      ),
+      header,
       transcriptView(clip),
       h("div", { class: "player" }, button, wave, add, star, edit, remove),
     ),
@@ -1151,21 +1321,21 @@ function clipCard(clip) {
       },
     });
   });
-  remove.addEventListener("click", () => {
-    if (!confirm(`Delete this recording of ${clip.username}?`)) return;
-    stopIfPlaying(clipSrc(clip.id));
-    void api(`/api/recordings/${clip.id}`, { method: "DELETE" }).then(
-      () => {
-        card.remove();
-        clipSelection.refresh();
-        void loadUsers();
-      },
-      (/** @type {unknown} */ error) => {
-        toast(errorMessage(error));
-      },
-    );
-  });
   return card;
+}
+
+/** @param {Clip} clip */
+function confirmRemove(clip) {
+  const status = memberStatus;
+  if (isOwner || status === null) return confirm(`Delete this recording of ${clip.username}?`);
+  if (clip.userId === myId) return confirm("Delete this recording of you? Your own are free.");
+  const { free, freeLeftToday } = status.remove;
+  if (free) {
+    return confirm(
+      `Delete this recording of ${clip.username}? That uses 1 of your ${freeLeftToday} free deletes left today.`,
+    );
+  }
+  return confirmSpend("remove", `Delete this recording of ${clip.username}`);
 }
 
 /** @param {boolean} reset */
@@ -1599,7 +1769,8 @@ byId("editor-cancel").addEventListener("click", () => {
 
 document.addEventListener("keydown", (event) => {
   const target = /** @type {Element} */ (event.target);
-  if (editorDialog.open || target.closest("input, textarea, [contenteditable]") !== null) return;
+  if (!isOwner || editorDialog.open) return;
+  if (target.closest("input, textarea, [contenteditable]") !== null) return;
   const selection = activeTab === "sounds" ? soundSelection : clipSelection;
   if (event.key === "Escape" && selection.size() > 0) {
     selection.clear();
@@ -1620,6 +1791,11 @@ try {
   savedTab = localStorage.getItem("usher-tab");
 } catch {
   /* storage unavailable */
+}
+try {
+  await loadMe();
+} catch (error) {
+  toast(`Could not load your account: ${errorMessage(error)}`);
 }
 showTab(savedTab === "recordings" ? "recordings" : "sounds");
 void loadSoundboard();

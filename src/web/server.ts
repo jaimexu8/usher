@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
 import { stat, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -14,15 +15,21 @@ import {
   type SettingsStore,
 } from "../voice/soundboard.ts";
 import type { VoiceClip, VoiceClipStore } from "../voice/store.ts";
+import { AllowanceError, type Allowance, type Charge } from "./allowance.ts";
 import {
   LoginLimiter,
   SESSION_COOKIE,
+  STATE_COOKIE,
   Sessions,
   clearedSessionCookie,
-  passwordMatches,
+  clearedStateCookie,
   readCookie,
   sessionCookie,
+  stateCookie,
+  stateMatches,
+  type SessionUser,
 } from "./auth.ts";
+import { OAuthError, type SignIn } from "./discord-oauth.ts";
 import { changesAudio, parseEditSpec, type AudioEditor, type EditSpec } from "./edit.ts";
 import { SoundError, resolveInside, type SoundLibrary } from "./sounds.ts";
 import { VoiceControlError, type VoiceControl } from "./voice-control.ts";
@@ -174,6 +181,35 @@ async function sendAudio(req: IncomingMessage, res: ServerResponse, path: string
   await pipeline(createReadStream(path, { start, end }), res).catch(() => undefined);
 }
 
+const MEMBER_ROUTES: readonly (readonly [string, RegExp])[] = [
+  ["GET", /^\/$/],
+  ["GET", /^\/api\/me$/],
+  ["POST", /^\/api\/logout$/],
+  ["GET", /^\/api\/soundboard$/],
+  ["POST", /^\/api\/soundboard\/play$/],
+  ["GET", /^\/api\/sounds$/],
+  ["GET", /^\/api\/sounds\/(?:peaks|audio)$/],
+  ["GET", /^\/api\/recordings(?:\/users)?$/],
+  ["GET", /^\/api\/recordings\/\d{1,15}(?:\/audio|\/peaks)?$/],
+  ["POST", /^\/api\/recordings\/\d{1,15}\/sound$/],
+  ["DELETE", /^\/api\/recordings\/\d{1,15}$/],
+];
+
+export function memberMayRequest(method: string, path: string): boolean {
+  const verb = method === "HEAD" ? "GET" : method;
+  return MEMBER_ROUTES.some(([allowed, route]) => allowed === verb && route.test(path));
+}
+
+function redirect(res: ServerResponse, location: string, cookies: string[] = []): void {
+  res.writeHead(303, {
+    ...SECURITY_HEADERS,
+    location,
+    "cache-control": "no-store",
+    ...(cookies.length === 0 ? {} : { "set-cookie": cookies }),
+  });
+  res.end();
+}
+
 function clientKey(req: IncomingMessage): string {
   const forwarded = req.headers["x-forwarded-for"];
   const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
@@ -240,7 +276,10 @@ function intParam(value: string | null, min: number, max: number): number | unde
 }
 
 export interface WebServerDeps {
-  readonly password: string;
+  readonly signIn: SignIn;
+  readonly sessionSecret: string;
+  readonly ownerId: string;
+  readonly allowance: Allowance;
   readonly clips: VoiceClipStore;
   readonly sounds: SoundLibrary;
   readonly settings: SettingsStore;
@@ -255,7 +294,7 @@ export interface WebServerDeps {
 
 export function createWebServer(deps: WebServerDeps): Server {
   const assets = loadAssets();
-  const sessions = new Sessions(deps.password);
+  const sessions = new Sessions(deps.sessionSecret);
   const limiter = new LoginLimiter();
   const now = deps.now ?? (() => Date.now());
   const { clips, sounds, editor, log } = deps;
@@ -300,6 +339,18 @@ export function createWebServer(deps: WebServerDeps): Server {
     clips.forgetSound(path);
   };
 
+  const charged = async <T>(charge: Charge | undefined, run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      if (charge !== undefined) deps.allowance.refund(charge);
+      throw error;
+    }
+  };
+
+  const spent = (charge: Charge | undefined): string =>
+    charge === undefined || charge.cost === 0 ? "" : ` for ${charge.cost} gold`;
+
   const clipOr404 = (rawId: string): VoiceClip => {
     const clip = clips.get(Number(rawId));
     if (clip === undefined) throw new HttpError(404, "recording not found");
@@ -318,35 +369,75 @@ export function createWebServer(deps: WebServerDeps): Server {
       return;
     }
 
-    if (method === "POST" && path === "/api/login") {
-      const key = clientKey(req);
-      if (limiter.blocked(key, now())) throw new HttpError(429, "too many attempts, try later");
-      const body = await readJson(req);
-      const input =
-        typeof body === "object" && body !== null && "password" in body ? body.password : undefined;
-      if (typeof input !== "string" || !passwordMatches(input, deps.password)) {
-        limiter.fail(key, now());
-        throw new HttpError(401, "wrong password");
-      }
-      limiter.succeed(key);
-      res.setHeader("set-cookie", sessionCookie(sessions.issue(now())));
-      sendJson(res, 200, { ok: true });
+    if (read && path === "/auth/discord") {
+      const state = randomBytes(16).toString("hex");
+      redirect(res, deps.signIn.authorizeUrl(state), [stateCookie(state)]);
       return;
     }
 
-    const authed = sessions.verify(readCookie(req.headers.cookie, SESSION_COOKIE), now());
-    if (!authed) {
+    if (read && path === "/auth/callback") {
+      const key = clientKey(req);
+      const failed = (message: string) => {
+        redirect(res, `/login?${new URLSearchParams({ error: message }).toString()}`, [
+          clearedStateCookie(),
+        ]);
+      };
+      if (limiter.blocked(key, now())) {
+        failed("Too many sign-in attempts. Try again in 15 minutes.");
+        return;
+      }
+      const code = url.searchParams.get("code");
+      const expected = readCookie(req.headers.cookie, STATE_COOKIE);
+      if (code === null || !stateMatches(url.searchParams.get("state"), expected)) {
+        limiter.fail(key, now());
+        failed(
+          url.searchParams.get("error") === "access_denied"
+            ? "Sign-in was cancelled."
+            : "Sign-in expired. Try again.",
+        );
+        return;
+      }
+      let user: SessionUser;
+      try {
+        user = await deps.signIn.signIn(code);
+      } catch (error) {
+        if (!(error instanceof OAuthError)) throw error;
+        limiter.fail(key, now());
+        log.warn(`sign-in failed: ${error.message}`);
+        failed(`${error.message.charAt(0).toUpperCase()}${error.message.slice(1)}.`);
+        return;
+      }
+      limiter.succeed(key);
+      log.info(`${user.username} (${user.id}) signed in`);
+      redirect(res, "/", [clearedStateCookie(), sessionCookie(sessions.issue(user, now()))]);
+      return;
+    }
+
+    const viewer = sessions.verify(readCookie(req.headers.cookie, SESSION_COOKIE), now());
+    if (viewer === undefined) {
       if (read && path === "/") {
-        res.writeHead(303, { ...SECURITY_HEADERS, location: "/login" });
-        res.end();
+        redirect(res, "/login");
         return;
       }
       throw new HttpError(401, "not signed in");
     }
     if (!read && !sameOrigin(req)) throw new HttpError(403, "cross-origin request refused");
+    const owner = viewer.id === deps.ownerId;
+    if (!owner && !memberMayRequest(method, path)) {
+      throw new HttpError(403, "only the owner can do that");
+    }
 
     if (read && path === "/" && asset !== undefined) {
       send(res, 200, asset.body, asset.type);
+      return;
+    }
+
+    if (method === "GET" && path === "/api/me") {
+      sendJson(res, 200, {
+        user: { id: viewer.id, username: viewer.username, avatarUrl: viewer.avatarUrl ?? null },
+        owner,
+        status: owner ? null : deps.allowance.status(viewer.id, now()),
+      });
       return;
     }
 
@@ -412,9 +503,10 @@ export function createWebServer(deps: WebServerDeps): Server {
       if (!isText(target)) throw new HttpError(400, "expected a sound path");
       const info = await stat(sounds.file(target)).catch(() => undefined);
       if (info?.isFile() !== true) throw new HttpError(404, "sound not found");
-      await control.play(target);
-      log.info(`played ${target} in voice on request`);
-      sendJson(res, 200, { ok: true });
+      const charge = owner ? undefined : deps.allowance.charge(viewer.id, "play", target, now());
+      await charged(charge, () => control.play(target, owner));
+      log.info(`${viewer.username} played ${target} in voice${spent(charge)}`);
+      sendJson(res, 200, { ok: true, cost: charge?.cost ?? 0 });
       return;
     }
 
@@ -583,17 +675,27 @@ export function createWebServer(deps: WebServerDeps): Server {
       }
       if (method === "POST" && action === "/sound") {
         const clip = clipOr404(id);
+        if (!owner && clip.soundFile !== undefined) {
+          throw new HttpError(409, "that recording is already in sounds");
+        }
         const source = resolveInside(deps.recordingsDir, clip.path);
         const name = soundBaseName(clip.username, clip.startedAtMs, clip.transcript, deps.timeZone);
-        const saved = await sounds.addCopy(source, name).catch((error: unknown) => {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            throw new HttpError(404, "recording file is missing");
-          }
-          throw error;
-        });
+        const charge = owner
+          ? undefined
+          : deps.allowance.charge(viewer.id, "add", String(clip.id), now());
+        const saved = await charged(charge, () =>
+          sounds.addCopy(source, name).catch((error: unknown) => {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+              throw new HttpError(404, "recording file is missing");
+            }
+            throw error;
+          }),
+        );
         clips.setSoundFile(clip.id, saved);
-        log.info(`added recording ${clip.id} to sounds as ${saved}`);
-        sendJson(res, 201, { path: saved });
+        log.info(
+          `${viewer.username} added recording ${clip.id} to sounds as ${saved}${spent(charge)}`,
+        );
+        sendJson(res, 201, { path: saved, cost: charge?.cost ?? 0 });
         return;
       }
       if (method === "GET" && action === "/peaks") {
@@ -631,9 +733,16 @@ export function createWebServer(deps: WebServerDeps): Server {
       }
       if (method === "DELETE" && action === undefined) {
         const clip = clipOr404(id);
-        await deleteClip(clip);
-        log.info(`deleted recording ${clip.id} (${clip.path})`);
-        sendJson(res, 200, { ok: true });
+        if (!owner && clip.soundFile !== undefined) {
+          throw new HttpError(403, "recordings already in sounds can't be deleted");
+        }
+        const charge =
+          owner || clip.userId === viewer.id
+            ? undefined
+            : deps.allowance.charge(viewer.id, "remove", String(clip.id), now());
+        await charged(charge, () => deleteClip(clip));
+        log.info(`${viewer.username} deleted recording ${clip.id} (${clip.path})${spent(charge)}`);
+        sendJson(res, 200, { ok: true, cost: charge?.cost ?? 0 });
         return;
       }
     }
@@ -646,7 +755,8 @@ export function createWebServer(deps: WebServerDeps): Server {
       const status =
         error instanceof HttpError ||
         error instanceof SoundError ||
-        error instanceof VoiceControlError
+        error instanceof VoiceControlError ||
+        error instanceof AllowanceError
           ? error.status
           : 500;
       if (status === 500) log.error(`${req.method ?? "?"} ${req.url ?? "?"} failed`, error);

@@ -6,6 +6,7 @@ import type { AnnouncementLedger, Announcements } from "./discord/player-log.ts"
 import { LevelingStore } from "./leveling/store.ts";
 import type { Player } from "./mc/server.ts";
 import { VoiceClipStore } from "./voice/store.ts";
+import { UsageLedger } from "./web/usage-ledger.ts";
 
 export interface PlayerStats {
   id: string;
@@ -96,6 +97,7 @@ export class Store implements AnnouncementLedger, MemberLedger {
   readonly #db: DatabaseSync;
   #leveling: LevelingStore | undefined;
   #voice: VoiceClipStore | undefined;
+  #usage: UsageLedger | undefined;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -117,6 +119,11 @@ export class Store implements AnnouncementLedger, MemberLedger {
   voice(): VoiceClipStore {
     this.#voice ??= new VoiceClipStore(this.#db);
     return this.#voice;
+  }
+
+  usage(): UsageLedger {
+    this.#usage ??= new UsageLedger(this.#db);
+    return this.#usage;
   }
 
   #transaction(run: () => void): void {

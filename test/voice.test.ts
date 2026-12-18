@@ -43,6 +43,7 @@ import {
   readSoundboardSettings,
   saveSoundboardSettings,
   soundFilePath,
+  type PlayResult,
 } from "../src/voice/soundboard.ts";
 
 interface OggPage {
@@ -405,14 +406,18 @@ describe("Soundboard", () => {
       await fire(4, 2 * 60_000);
       assert.equal(played.length, 4, "reschedule applies the new delay at once");
 
-      assert.equal(soundboard.playNow(join(root, "a.mp3")), true);
+      assert.equal(soundboard.playNow(join(root, "a.mp3"), false), "playing");
+      player.state = { status: AudioPlayerStatus.Playing };
+      assert.equal(soundboard.playNow(join(root, "b.mp3"), false), "busy");
+      assert.equal(soundboard.playNow(join(root, "b.mp3"), true), "playing");
+      player.state = { status: AudioPlayerStatus.Idle };
       player.playable = [];
-      assert.equal(soundboard.playNow(join(root, "b.mp3")), false);
-      await fire(6, 2 * 60_000);
+      assert.equal(soundboard.playNow(join(root, "a.mp3"), true), "disconnected");
+      await fire(7, 2 * 60_000);
       soundboard.stop();
 
       const [a, b] = [join(root, "a.mp3"), join(root, "b.mp3")];
-      assert.deepEqual(played, [a, b, a, b, a]);
+      assert.deepEqual(played, [a, b, a, b, a, b]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -501,7 +506,7 @@ describe("voice control server", () => {
     const root = await mkdtemp(join(tmpdir(), "usher-control-"));
     await writeFile(join(root, "boom.mp3"), "");
     const calls: string[] = [];
-    let connected = true;
+    let result: PlayResult = "playing";
     const server = await startVoiceControl({
       host: "127.0.0.1",
       port: 0,
@@ -509,9 +514,9 @@ describe("voice control server", () => {
       soundsDir: root,
       log: silentLogger,
       soundboard: {
-        playNow: (file) => {
-          calls.push(`play ${file}`);
-          return connected;
+        playNow: (file, interrupt) => {
+          calls.push(`play ${file}${interrupt ? "" : " politely"}`);
+          return result;
         },
         stopPlayback: () => calls.push("stop"),
         reschedule: () => calls.push("reschedule"),
@@ -532,15 +537,21 @@ describe("voice control server", () => {
       assert.equal((await post("/play", { path: "boom.mp3" })).status, 200);
       assert.equal((await post("/play", { path: "../boom.mp3" })).status, 404);
       assert.equal((await post("/play", { path: "missing.mp3" })).status, 404);
-      connected = false;
+      result = "busy";
+      const busy = await post("/play", { path: "boom.mp3", interrupt: false });
+      assert.equal(busy.status, 409);
+      assert.match(((await busy.json()) as { error: string }).error, /another sound is playing/);
+      result = "disconnected";
       const refused = await post("/play", { path: "boom.mp3" });
       assert.equal(refused.status, 409);
       assert.match(((await refused.json()) as { error: string }).error, /not connected/);
       assert.equal((await post("/stop", {})).status, 200);
       assert.equal((await post("/reschedule", {})).status, 200);
+      const boom = join(root, "boom.mp3");
       assert.deepEqual(calls, [
-        `play ${join(root, "boom.mp3")}`,
-        `play ${join(root, "boom.mp3")}`,
+        `play ${boom}`,
+        `play ${boom} politely`,
+        `play ${boom}`,
         "stop",
         "reschedule",
       ]);

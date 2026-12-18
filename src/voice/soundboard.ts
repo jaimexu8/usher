@@ -149,6 +149,8 @@ function ffmpegResource(file: string, log: Logger): AudioResource<string> {
   return createAudioResource(ffmpeg.stdout, { inputType: StreamType.OggOpus, metadata: file });
 }
 
+export type PlayResult = "playing" | "busy" | "disconnected";
+
 export interface SoundboardDeps {
   readonly dir: string;
   readonly log: Logger;
@@ -201,11 +203,12 @@ export class Soundboard {
     this.#schedule();
   }
 
-  playNow(file: string): boolean {
-    if (this.#stopped || this.#player.playable.length === 0) return false;
+  playNow(file: string, interrupt: boolean): PlayResult {
+    if (this.#stopped || this.#player.playable.length === 0) return "disconnected";
+    if (!interrupt && this.#player.state.status !== AudioPlayerStatus.Idle) return "busy";
     this.#log.info(`playing ${file} on request`);
     this.#player.play(this.#createResource(file));
-    return true;
+    return "playing";
   }
 
   stopPlayback(): void {

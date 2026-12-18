@@ -9,19 +9,15 @@
     <script type="module" src="/static/login.js"></script>
   </head>
   <body class="login">
-    <form id="login-form" class="login-card">
+    <main class="login-card">
       <span class="brand">usher</span>
-      <label for="password">Password</label>
-      <input
-        id="password"
-        name="password"
-        type="password"
-        autocomplete="current-password"
-        required
-        autofocus
-      />
-      <button type="submit">Sign in</button>
+      <h1>The voice channel soundboard</h1>
+      <p class="login-note">
+        Play sounds in voice and turn recordings into new ones. How often depends on your level in
+        the server.
+      </p>
+      <a class="discord-button" href="/auth/discord">Sign in with Discord</a>
       <p class="error" id="login-error" role="alert" hidden></p>
-    </form>
+    </main>
   </body>
 </html>

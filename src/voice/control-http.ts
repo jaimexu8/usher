@@ -24,20 +24,25 @@ function reply(res: ServerResponse, status: number, body: Record<string, unknown
   res.end(payload);
 }
 
-async function soundPath(req: IncomingMessage, soundsDir: string): Promise<string | undefined> {
+async function playRequest(
+  req: IncomingMessage,
+  soundsDir: string,
+): Promise<{ path: string; interrupt: boolean } | undefined> {
   let body: unknown;
   try {
     body = JSON.parse((await readBody(req, MAX_BODY_BYTES)).toString("utf8"));
   } catch {
     return undefined;
   }
+  if (typeof body !== "object" || body === null) return undefined;
   const path =
-    typeof body === "object" && body !== null && "path" in body && typeof body.path === "string"
+    "path" in body && typeof body.path === "string"
       ? soundFilePath(soundsDir, body.path)
       : undefined;
   if (path === undefined) return undefined;
   const info = await stat(path).catch(() => undefined);
-  return info?.isFile() === true ? path : undefined;
+  if (info?.isFile() !== true) return undefined;
+  return { path, interrupt: !("interrupt" in body) || body.interrupt !== false };
 }
 
 export async function startVoiceControl(options: VoiceControlOptions): Promise<Server> {
@@ -55,11 +60,16 @@ export async function startVoiceControl(options: VoiceControlOptions): Promise<S
       }
       switch (req.url) {
         case "/play": {
-          const path = await soundPath(req, options.soundsDir);
-          if (path === undefined) {
+          const request = await playRequest(req, options.soundsDir);
+          if (request === undefined) {
             reply(res, 404, { error: "sound not found" });
-          } else if (!soundboard.playNow(path)) {
+            return;
+          }
+          const result = soundboard.playNow(request.path, request.interrupt);
+          if (result === "disconnected") {
             reply(res, 409, { error: "the bot is not connected to voice right now" });
+          } else if (result === "busy") {
+            reply(res, 409, { error: "another sound is playing in voice, try again when it ends" });
           } else {
             reply(res, 200, { ok: true });
           }

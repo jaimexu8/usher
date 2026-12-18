@@ -1,38 +1,68 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 export const SESSION_COOKIE = "usher_session";
-export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
+export const STATE_COOKIE = "usher_oauth_state";
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
+const STATE_TTL_S = 10 * 60;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_MAX_FAILURES = 10;
 
-function digest(value: string): Buffer {
-  return createHash("sha256").update(value).digest();
+export interface SessionUser {
+  readonly id: string;
+  readonly username: string;
+  readonly avatarUrl: string | undefined;
 }
 
-export function passwordMatches(input: string, password: string): boolean {
-  return timingSafeEqual(digest(input), digest(password));
+function isSessionPayload(
+  value: unknown,
+): value is { id: string; username: string; avatarUrl: string | null; expires: number } {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.id === "string" &&
+    /^\d{1,20}$/.test(record.id) &&
+    typeof record.username === "string" &&
+    (typeof record.avatarUrl === "string" || record.avatarUrl === null) &&
+    typeof record.expires === "number"
+  );
 }
 
 export class Sessions {
   readonly #key: Buffer;
 
-  constructor(password: string) {
-    this.#key = createHmac("sha256", "usher-web-session").update(password).digest();
+  constructor(secret: string) {
+    this.#key = createHmac("sha256", "usher-web-session").update(secret).digest();
   }
 
-  issue(now: number): string {
-    const expires = String(now + SESSION_TTL_MS);
-    return `${expires}.${this.#sign(expires)}`;
+  issue(user: SessionUser, now: number): string {
+    const payload = Buffer.from(
+      JSON.stringify({
+        id: user.id,
+        username: user.username,
+        avatarUrl: user.avatarUrl ?? null,
+        expires: now + SESSION_TTL_MS,
+      }),
+    ).toString("base64url");
+    return `${payload}.${this.#sign(payload)}`;
   }
 
-  verify(token: string | undefined, now: number): boolean {
-    if (token === undefined) return false;
-    const [expires, signature, extra] = token.split(".");
-    if (expires === undefined || signature === undefined || extra !== undefined) return false;
-    const expected = Buffer.from(this.#sign(expires));
+  verify(token: string | undefined, now: number): SessionUser | undefined {
+    if (token === undefined) return undefined;
+    const [payload, signature, extra] = token.split(".");
+    if (payload === undefined || signature === undefined || extra !== undefined) return undefined;
+    const expected = Buffer.from(this.#sign(payload));
     const provided = Buffer.from(signature);
-    if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) return false;
-    return Number(expires) > now;
+    if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+      return undefined;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    } catch {
+      return undefined;
+    }
+    if (!isSessionPayload(parsed) || parsed.expires <= now) return undefined;
+    return { id: parsed.id, username: parsed.username, avatarUrl: parsed.avatarUrl ?? undefined };
   }
 
   #sign(value: string): string {
@@ -42,11 +72,26 @@ export class Sessions {
 
 export function sessionCookie(token: string): string {
   const maxAge = Math.floor(SESSION_TTL_MS / 1_000);
-  return `${SESSION_COOKIE}=${token}; Max-Age=${maxAge}; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  return `${SESSION_COOKIE}=${token}; Max-Age=${maxAge}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 export function clearedSessionCookie(): string {
-  return `${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Strict`;
+  return `${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function stateCookie(state: string): string {
+  return `${STATE_COOKIE}=${state}; Max-Age=${STATE_TTL_S}; Path=/auth; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function clearedStateCookie(): string {
+  return `${STATE_COOKIE}=; Max-Age=0; Path=/auth; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function stateMatches(provided: string | null, expected: string | undefined): boolean {
+  if (provided === null || expected === undefined || provided === "") return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function readCookie(header: string | undefined, name: string): string | undefined {

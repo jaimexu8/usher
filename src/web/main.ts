@@ -2,9 +2,12 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError } from "../config.ts";
+import { LEVELING_CONFIG } from "../leveling/config.ts";
 import { createLogger } from "../log.ts";
 import { Store } from "../store.ts";
+import { Allowance } from "./allowance.ts";
 import { loadWebConfig, type WebConfig } from "./config.ts";
+import { DiscordOAuth } from "./discord-oauth.ts";
 import { AudioEditor } from "./edit.ts";
 import { createWebServer } from "./server.ts";
 import { VoiceControlClient } from "./voice-control.ts";
@@ -25,7 +28,21 @@ const store = new Store(join(config.dataDir, "usher.db"));
 const previewDir = join(tmpdir(), "usher-previews");
 await rm(previewDir, { recursive: true, force: true });
 const server = createWebServer({
-  password: config.password,
+  signIn: new DiscordOAuth({
+    clientId: config.discordClientId,
+    clientSecret: config.discordClientSecret,
+    redirectUri: `${config.publicUrl}/auth/callback`,
+    guildId: LEVELING_CONFIG.guildId,
+  }),
+  sessionSecret: config.discordClientSecret,
+  ownerId: config.ownerId,
+  allowance: new Allowance({
+    leveling: store.leveling(),
+    ledger: store.usage(),
+    guildId: LEVELING_CONFIG.guildId,
+    ownerId: config.ownerId,
+    timeZone: config.timeZone,
+  }),
   clips: store.voice(),
   sounds: new SoundLibrary({ dir: config.soundsDir }),
   settings: store,

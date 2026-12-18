@@ -79,14 +79,28 @@ The bot is in voice whenever anyone is (`src/leveling/voice-anchor.ts`), always 
 
 ### Web UI (`usher.jaimexu.dev`)
 
-The `web` service (`src/web/`) is a small password-protected site, reachable from anywhere through the GCP relay:
+The `web` service (`src/web/`) is a small site reachable from anywhere through the GCP relay. Everyone signs in with Discord. The owner (`WEB_OWNER_ID`) can do everything below; other members get a limited view (see [Members, gold, and limits](#members-gold-and-limits)):
 
 - **Sounds**: drag and drop audio files (up to 25 MB, checked with ffprobe) into `sounds/`. The bot picks them up on its next random play. Play, rename, edit, or delete any sound, including those in `sounds/recorded/`. The random sounds card pauses or resumes them and sets how often they play (every N to M minutes, 1 to 1440). Settings live in SQLite; the bot reads them before each play, and the site tells the bot to reschedule right away when the interval changes. **Play in voice** on any sound plays it in the channel immediately (even while random sounds are paused), and **Stop sound in voice** cuts it off. Both go through the bot's control API (`src/voice/control-http.ts`, port 1791 on the compose network only, Bearer `VOICE_CONTROL_TOKEN`).
 - **Recordings**: every clip with the member's avatar, username, time, duration, and transcript. Filter by member, play, edit, delete (removes the file), or **Add to sounds**, which copies the clip to `sounds/recorded/` as `username - dd-mm-yy HH.MM - <short transcript...>.ogg` (times in America/New_York; `/` and `:` are not allowed in file names, so the date uses `-` and the time uses `.`).
 - **Favorites**: the star on any sound or recording pins it to the top of its list. Sound favorites are stored by path in `sound_favorites` and follow renames; recording favorites are a column on `voice_clips`.
 - **Editing**: the editor trims a clip or sound in place (drag the handles on the waveform, or type start and end times; Enter saves). Background noise removal uses DeepFilterNet 3 (`deep-filter`, a neural speech enhancer built into the image): Reduce caps suppression at 18 dB so voices stay natural, Strong removes as much as it can and adds a post-filter. It separates speech from fans, keyboards, and hiss well, but it keeps other people's voices, and a loud electrical hum can garble Strong. Files longer than 15 minutes can't be denoised. A speech clarity chain (high-pass, presence EQ, compression) is also available. Preview renders the result to `/tmp` so you can hear it before saving; saving re-encodes the file in its own format.
 
-Sign-in uses `WEB_PASSWORD` from `.env`. The session cookie lasts 30 days and is signed with a key derived from the password, so changing the password signs everyone out. Ten failed sign-ins from one IP lock it out for 15 minutes.
+Sign-in is Discord OAuth (`identify` and `guilds.members.read` scopes): only members of guild `401520007227506698` get in, checked at each sign-in. The session cookie lasts 7 days and is signed with a key derived from `DISCORD_CLIENT_SECRET`, so rotating the secret signs everyone out. Ten failed sign-ins from one IP lock it out for 15 minutes.
+
+#### Members, gold, and limits
+
+Members other than the owner can listen to everything on the site and do three things in voice: **play** a sound, **add** a recording to sounds, and **delete** a recording that is not already in sounds. They can't upload, rename, edit, favorite, delete sounds, change random sound settings, or stop a sound, and their plays never cut off a sound that is already playing (the request is refused and not charged).
+
+Free uses scale with level against the highest level in the server, not counting the owner (`scale = level / topLevel`, so level 0 gets nothing):
+
+| Action             | Free at the top level | Free at half the top level | Free at level 0 | Price past the free ones (doubles each paid use that day) |
+| ------------------ | --------------------- | -------------------------- | --------------- | --------------------------------------------------------- |
+| Play in voice      | 1 every 30 minutes    | 1 every 60 minutes         | none            | 1, 2, 4, 8, ... gold                                      |
+| Add a recording    | 3 a day               | 2 a day                    | none            | 10, 20, 40, ... gold                                      |
+| Delete a recording | 2 a day               | 1 a day                    | none            | 5, 10, 20, ... gold                                       |
+
+Free plays are a rate (the wait is `30 minutes / scale` after the last free one); free adds and deletes are `round(3 * scale)` and `round(2 * scale)` a day. Deleting your own recordings is always free. Gold is `floor(total XP / 500)` minus gold spent, so existing XP counts and new XP keeps earning. Days and prices reset at midnight `America/New_York`. Every use is recorded in SQLite (`web_usage`); failed actions are refunded. Policy constants live in `src/web/allowance.ts`.
 
 Request path: browser → Caddy on the GCP relay (TLS for `usher.jaimexu.dev`, in `~/omnigent/deploy/docker/Caddyfile` on the VM) → frps vhost port 8080 → `usher-frpc` (`deploy/frpc.toml`) → `web:8080`. DNS is a Porkbun A record `usher.jaimexu.dev → 35.208.35.157`.
 
@@ -235,8 +249,11 @@ src/
     naming.ts           Transcript cleanup and recorded-sound file names
   web/
     main.ts             Web UI entrypoint (docker compose service "web")
-    server.ts           HTTP routes, auth gate, and audio streaming with ranges
-    auth.ts             Password check, signed session cookie, login rate limit
+    server.ts           HTTP routes, owner/member gate, charging, and audio streaming with ranges
+    auth.ts             Signed session cookie, OAuth state cookie, sign-in rate limit
+    discord-oauth.ts    Discord OAuth code exchange and guild membership check
+    allowance.ts        Member gold, free allowances by level, and doubling prices
+    usage-ledger.ts     SQLite log of member plays, adds, and deletes
     sounds.ts           sounds/ listing, uploads, copies, and deletes
     config.ts           Web environment variables
     public/             Static UI (HTML, CSS, JSDoc-typed JS checked by tsc)

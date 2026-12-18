@@ -343,6 +343,15 @@ export class LevelingStore {
     return row.ahead + 1;
   }
 
+  getTopLevel(guildId: string, excludeUserId: string): number {
+    const row = this.#db
+      .prepare(
+        "SELECT COALESCE(MAX(level), 0) AS level FROM leveling_users WHERE guild_id = ? AND user_id != ?",
+      )
+      .get(guildId, excludeUserId) as { level: number };
+    return row.level;
+  }
+
   getTotalUsers(guildId: string): number {
     const row = this.#db
       .prepare("SELECT COUNT(*) AS total FROM leveling_users WHERE guild_id = ? AND xp > 0")

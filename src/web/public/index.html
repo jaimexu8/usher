@@ -15,12 +15,41 @@
         <button role="tab" data-tab="sounds" aria-selected="true">Sounds</button>
         <button role="tab" data-tab="recordings" aria-selected="false">Recordings</button>
       </nav>
+      <span class="me" id="me"></span>
       <button class="ghost" id="logout" type="button">Sign out</button>
     </header>
 
     <main>
+      <section class="wallet" id="wallet" aria-labelledby="wallet-gold" hidden>
+        <div class="wallet-head">
+          <strong id="wallet-gold"></strong>
+          <span class="meta" id="wallet-level"></span>
+          <span class="spacer"></span>
+          <span class="meta" id="wallet-next"></span>
+        </div>
+        <dl class="wallet-rows">
+          <div>
+            <dt>Play in voice</dt>
+            <dd id="allow-play"></dd>
+          </div>
+          <div>
+            <dt>Add to sounds</dt>
+            <dd id="allow-add"></dd>
+          </div>
+          <div>
+            <dt>Delete recordings</dt>
+            <dd id="allow-remove"></dd>
+          </div>
+        </dl>
+        <p class="wallet-note">
+          You earn 1 gold for every 500 XP in the server. Past the free ones, each use costs gold
+          and the price doubles with every extra use of the same thing that day. Free uses and
+          prices reset at midnight Eastern.
+        </p>
+      </section>
+
       <section id="tab-sounds" class="panel" role="tabpanel">
-        <div class="soundboard">
+        <div class="soundboard" data-owner-only>
           <div class="soundboard-main">
             <div class="soundboard-text">
               <strong id="soundboard-label">Random sounds</strong>
@@ -62,7 +91,7 @@
             </button>
           </div>
         </div>
-        <label class="dropzone" id="dropzone">
+        <label class="dropzone" id="dropzone" data-owner-only>
           <input
             id="file-input"
             type="file"
@@ -76,7 +105,7 @@
             play them right away.</span
           >
         </label>
-        <ul class="uploads" id="uploads"></ul>
+        <ul class="uploads" id="uploads" data-owner-only></ul>
 
         <div id="sound-lists">
           <div class="section-head">
@@ -91,7 +120,9 @@
           </div>
           <ul class="rows" id="recorded-list"></ul>
         </div>
-        <p class="hint">Click to select, Ctrl or Cmd click to add, Shift click for a range.</p>
+        <p class="hint" data-owner-only>
+          Click to select, Ctrl or Cmd click to add, Shift click for a range.
+        </p>
         <div class="selection-bar" id="sounds-selection" hidden>
           <span class="selection-count"></span>
           <button type="button" data-action="all">Select all</button>
@@ -104,7 +135,9 @@
         <div class="users" id="user-filter"></div>
         <ul class="clips" id="clip-list"></ul>
         <button class="more" id="load-more" type="button" hidden>Load more</button>
-        <p class="hint">Click to select, Ctrl or Cmd click to add, Shift click for a range.</p>
+        <p class="hint" data-owner-only>
+          Click to select, Ctrl or Cmd click to add, Shift click for a range.
+        </p>
         <div class="selection-bar" id="clips-selection" hidden>
           <span class="selection-count"></span>
           <button type="button" data-action="all">Select all</button>

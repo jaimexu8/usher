@@ -8,7 +8,7 @@ export class VoiceControlError extends Error {
 }
 
 export interface VoiceControl {
-  play(path: string): Promise<void>;
+  play(path: string, interrupt: boolean): Promise<void>;
   stop(): Promise<void>;
   reschedule(): Promise<void>;
 }
@@ -24,8 +24,8 @@ export class VoiceControlClient implements VoiceControl {
     this.#fetch = fetchImpl;
   }
 
-  play(path: string): Promise<void> {
-    return this.#post("/play", { path });
+  play(path: string, interrupt: boolean): Promise<void> {
+    return this.#post("/play", { path, interrupt });
   }
 
   stop(): Promise<void> {
@@ -36,7 +36,7 @@ export class VoiceControlClient implements VoiceControl {
     return this.#post("/reschedule", {});
   }
 
-  async #post(route: string, body: Record<string, string>): Promise<void> {
+  async #post(route: string, body: Record<string, string | boolean>): Promise<void> {
     let response: Response;
     try {
       response = await this.#fetch(new URL(route, this.#url), {

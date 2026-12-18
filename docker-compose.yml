@@ -29,8 +29,9 @@ services:
         ipv4_address: 172.28.10.12
       default:
 
-  # Web UI at https://usher.jaimexu.dev (via frpc -> GCP relay). Sound uploads
-  # land in ./sounds, where the bot picks them up on its next random play.
+  # Web UI at https://usher.jaimexu.dev (via frpc -> GCP relay). Members of the
+  # leveling guild sign in with Discord; WEB_OWNER_ID has full access. Sound
+  # uploads land in ./sounds, where the bot picks them up on its next random play.
   web:
     image: usher:local
     container_name: usher-web
@@ -42,7 +43,10 @@ services:
     environment:
       DATA_DIR: /data
       SOUNDS_DIR: /sounds
-      WEB_PASSWORD: ${WEB_PASSWORD:?set WEB_PASSWORD in .env}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:?set DISCORD_CLIENT_ID in .env}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:?set DISCORD_CLIENT_SECRET in .env}
+      WEB_OWNER_ID: ${WEB_OWNER_ID:?set WEB_OWNER_ID in .env}
+      WEB_PUBLIC_URL: ${WEB_PUBLIC_URL:-https://usher.jaimexu.dev}
       # Bot's internal control API (play now, apply new timing). Not published.
       VOICE_CONTROL_URL: http://usher:1791
       VOICE_CONTROL_TOKEN: ${VOICE_CONTROL_TOKEN:?set VOICE_CONTROL_TOKEN in .env}

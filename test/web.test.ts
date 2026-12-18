@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { silentLogger } from "../src/log.ts";
-import { LoginLimiter, Sessions, passwordMatches, readCookie } from "../src/web/auth.ts";
+import { LEVELING_CONFIG, totalXpForLevel } from "../src/leveling/config.ts";
+import { LevelingStore } from "../src/leveling/store.ts";
+import { Allowance, type MemberStatus } from "../src/web/allowance.ts";
+import { LoginLimiter, Sessions, readCookie, stateMatches } from "../src/web/auth.ts";
+import { OAuthError, type SignIn } from "../src/web/discord-oauth.ts";
+import { UsageLedger } from "../src/web/usage-ledger.ts";
 import { levelsFromSamples } from "../src/web/peaks.ts";
 import { createWebServer, parseRange } from "../src/web/server.ts";
 import { SoundLibrary, cleanFileName, resolveInside } from "../src/web/sounds.ts";
@@ -30,7 +35,10 @@ import {
 } from "../src/web/edit.ts";
 
 const TZ = "America/New_York";
-const PASSWORD = "correct horse battery";
+const SECRET = "client-secret-0123456789abcdef";
+const OWNER_ID = "100000000000000001";
+const MEMBER_ID = "200000000000000002";
+const TOP_ID = "300000000000000003";
 
 const newClip = (path: string, overrides: Partial<NewVoiceClip> = {}): NewVoiceClip => ({
   userId: "1",
@@ -231,11 +239,11 @@ describe("voice control client", () => {
         return reply();
       },
     );
-    await client.play("a b.mp3");
+    await client.play("a b.mp3", false);
     assert.deepEqual(seen[0], {
       url: "http://usher:1791/play",
       auth: "Bearer secret-token-0123456",
-      body: { path: "a b.mp3" },
+      body: { path: "a b.mp3", interrupt: false },
     });
     const failure = async (status: number, message: RegExp) => {
       await assert.rejects(client.stop(), (error: unknown) => {
@@ -255,20 +263,29 @@ describe("voice control client", () => {
 });
 
 describe("web auth", () => {
-  it("issues sessions that verify until they expire and reject tampering", () => {
-    const sessions = new Sessions(PASSWORD);
-    const token = sessions.issue(1_000);
-    assert.equal(sessions.verify(token, 2_000), true);
-    assert.equal(sessions.verify(token, 1_000 + 31 * 24 * 60 * 60_000), false);
-    assert.equal(sessions.verify(token.replace(/^\d+/, "9999999999999"), 2_000), false);
-    assert.equal(new Sessions("another password!").verify(token, 2_000), false);
-    assert.equal(sessions.verify(undefined, 2_000), false);
-    assert.equal(sessions.verify("garbage", 2_000), false);
+  it("issues sessions for a Discord user that verify until they expire and reject tampering", () => {
+    const sessions = new Sessions(SECRET);
+    const user = { id: MEMBER_ID, username: "gjp", avatarUrl: undefined };
+    const token = sessions.issue(user, 1_000);
+    assert.deepEqual(sessions.verify(token, 2_000), user);
+    assert.equal(sessions.verify(token, 1_000 + 8 * 24 * 60 * 60_000), undefined);
+    const [payload = "", signature = ""] = token.split(".");
+    const forged = Buffer.from(
+      JSON.stringify({ id: OWNER_ID, username: "gjp", avatarUrl: null, expires: 9e15 }),
+    ).toString("base64url");
+    assert.equal(sessions.verify(`${forged}.${signature}`, 2_000), undefined);
+    assert.equal(sessions.verify(`${payload}.${signature}x`, 2_000), undefined);
+    assert.equal(new Sessions("another secret 0123456").verify(token, 2_000), undefined);
+    assert.equal(sessions.verify(undefined, 2_000), undefined);
+    assert.equal(sessions.verify("garbage", 2_000), undefined);
   });
 
-  it("compares passwords, parses cookies, and limits repeated failures per client", () => {
-    assert.equal(passwordMatches(PASSWORD, PASSWORD), true);
-    assert.equal(passwordMatches("nope", PASSWORD), false);
+  it("matches sign-in state, parses cookies, and limits repeated failures per client", () => {
+    assert.equal(stateMatches("abc", "abc"), true);
+    assert.equal(stateMatches("abc", "abd"), false);
+    assert.equal(stateMatches("", ""), false);
+    assert.equal(stateMatches(null, "abc"), false);
+    assert.equal(stateMatches("abc", undefined), false);
     assert.equal(readCookie("a=1; usher_session=abc.def", "usher_session"), "abc.def");
     const limiter = new LoginLimiter();
     for (let i = 0; i < 10; i++) limiter.fail("1.2.3.4", i);
@@ -450,18 +467,28 @@ describe("web server", () => {
   let root: string;
   let base: string;
   let store: VoiceClipStore;
+  let leveling: LevelingStore;
   let cookie: string;
+  let ownerCookie = "";
+  let memberCookie = "";
+  let clock = Date.UTC(2026, 11, 18, 17, 0);
   let close: () => Promise<void>;
   const peakCalls: string[] = [];
   const settings = new Map<string, string>();
   const controlCalls: string[] = [];
   let botConnected = true;
+  let botBusy = false;
   const voiceControl: VoiceControl = {
-    play: (path) => {
-      controlCalls.push(`play ${path}`);
-      return botConnected
-        ? Promise.resolve()
-        : Promise.reject(new VoiceControlError(409, "the bot is not connected to voice right now"));
+    play: (path, interrupt) => {
+      controlCalls.push(`play ${path}${interrupt ? "" : " politely"}`);
+      if (!botConnected) {
+        return Promise.reject(
+          new VoiceControlError(409, "the bot is not connected to voice right now"),
+        );
+      }
+      return botBusy && !interrupt
+        ? Promise.reject(new VoiceControlError(409, "another sound is playing in voice"))
+        : Promise.resolve();
     },
     stop: () => {
       controlCalls.push("stop");
@@ -483,6 +510,19 @@ describe("web server", () => {
     if (text.startsWith("OggS")) return 2400;
     return text.startsWith("AUDIO") ? 1500 : undefined;
   };
+  const people: Record<string, { id: string; username: string; avatarUrl: undefined }> = {
+    "owner-code": { id: OWNER_ID, username: "jaime", avatarUrl: undefined },
+    "member-code": { id: MEMBER_ID, username: "gjp", avatarUrl: undefined },
+  };
+  const signIn: SignIn = {
+    authorizeUrl: (state) => `https://discord.example/authorize?state=${state}`,
+    signIn: (code) => {
+      const person = people[code];
+      return person === undefined
+        ? Promise.reject(new OAuthError(403, "only members of the Discord server can sign in"))
+        : Promise.resolve(person);
+    },
+  };
   const soundsDir = () => join(root, "sounds");
   const recordingsDir = () => join(root, "recordings");
 
@@ -490,7 +530,21 @@ describe("web server", () => {
     root = await mkdtemp(join(tmpdir(), "usher-web-"));
     await mkdir(join(recordingsDir(), "jaime-1"), { recursive: true });
     await writeFile(join(recordingsDir(), "jaime-1", "a.ogg"), "OggS-fake-audio");
-    store = new VoiceClipStore(new DatabaseSync(":memory:"));
+    const db = new DatabaseSync(":memory:");
+    store = new VoiceClipStore(db);
+    leveling = new LevelingStore(db);
+    const giveXp = (userId: string, amount: number) =>
+      leveling.awardXp({
+        guildId: LEVELING_CONFIG.guildId,
+        userId,
+        source: "text",
+        amount,
+        weekKey: "2026-12-13",
+        timestampMs: clock,
+      });
+    giveXp(OWNER_ID, totalXpForLevel(50));
+    giveXp(TOP_ID, totalXpForLevel(20));
+    giveXp(MEMBER_ID, totalXpForLevel(10) + 300);
     publishClip(
       store,
       newClip("jaime-1/a.ogg", {
@@ -502,7 +556,17 @@ describe("web server", () => {
       "what is going on in here",
     );
     const server = createWebServer({
-      password: PASSWORD,
+      signIn,
+      sessionSecret: SECRET,
+      ownerId: OWNER_ID,
+      allowance: new Allowance({
+        leveling,
+        ledger: new UsageLedger(db),
+        guildId: LEVELING_CONFIG.guildId,
+        ownerId: OWNER_ID,
+        timeZone: TZ,
+      }),
+      now: () => clock,
       clips: store,
       sounds: new SoundLibrary({
         dir: soundsDir(),
@@ -570,21 +634,50 @@ describe("web server", () => {
     assert.match(login.headers.get("content-security-policy") ?? "", /default-src 'self'/);
   });
 
-  it("rejects a wrong password and signs in with the right one", async () => {
-    const wrong = await call("/api/login", {
-      method: "POST",
-      body: JSON.stringify({ password: "x" }),
-    });
-    assert.equal(wrong.status, 401);
-    const right = await call("/api/login", {
-      method: "POST",
-      body: JSON.stringify({ password: PASSWORD }),
-    });
-    assert.equal(right.status, 200);
-    const setCookie = right.headers.get("set-cookie") ?? "";
-    assert.match(setCookie, /HttpOnly; Secure; SameSite=Strict/);
-    cookie = setCookie.split(";")[0] ?? "";
+  it("signs in with Discord only when the state matches and the user is a member", async () => {
+    const start = async () => {
+      const response = await call("/auth/discord");
+      assert.equal(response.status, 303);
+      const state = new URL(response.headers.get("location") ?? "").searchParams.get("state");
+      assert.match(state ?? "", /^[0-9a-f]{32}$/);
+      assert.match(response.headers.get("set-cookie") ?? "", /SameSite=Lax/);
+      return state ?? "";
+    };
+    const finish = (code: string, state: string, cookieState = state) =>
+      call(`/auth/callback?code=${code}&state=${state}`, {
+        headers: { cookie: `usher_oauth_state=${cookieState}` },
+      });
+    const sessionFrom = (response: Response) =>
+      (
+        response.headers.getSetCookie().find((line) => line.startsWith("usher_session=")) ?? ""
+      ).split(";")[0] ?? "";
+    const errorOf = (response: Response) =>
+      new URL(response.headers.get("location") ?? "", base).searchParams.get("error");
+
+    const forged = await finish("owner-code", await start(), "f".repeat(32));
+    assert.equal(forged.status, 303);
+    assert.match(errorOf(forged) ?? "", /expired/);
+    assert.equal(sessionFrom(forged), "");
+
+    const outsider = await finish("stranger-code", await start());
+    assert.match(errorOf(outsider) ?? "", /only members/i);
+    assert.equal(sessionFrom(outsider), "");
+
+    const owner = await finish("owner-code", await start());
+    assert.equal(owner.headers.get("location"), "/");
+    assert.match(
+      owner.headers.getSetCookie().find((line) => line.startsWith("usher_session=")) ?? "",
+      /HttpOnly; Secure; SameSite=Lax/,
+    );
+    ownerCookie = sessionFrom(owner);
+    memberCookie = sessionFrom(await finish("member-code", await start()));
+    cookie = ownerCookie;
     assert.equal((await call("/")).status, 200);
+    assert.deepEqual(await (await call("/api/me")).json(), {
+      user: { id: OWNER_ID, username: "jaime", avatarUrl: null },
+      owner: true,
+      status: null,
+    });
   });
 
   it("uploads, lists, streams, and deletes sounds", async () => {
@@ -668,7 +761,7 @@ describe("web server", () => {
     const added = await call(`/api/recordings/${clip.id}/sound`, { method: "POST" });
     assert.equal(added.status, 201);
     const expected = "recorded/jaime - 16-12-26 23.52 - what is going on in here.ogg";
-    assert.deepEqual(await added.json(), { path: expected });
+    assert.deepEqual(await added.json(), { path: expected, cost: 0 });
     assert.equal(store.get(clip.id)?.soundFile, expected);
     assert.equal(await readFile(join(soundsDir(), expected), "utf8"), "OggS-fake-audio");
 
@@ -990,5 +1083,160 @@ describe("web server", () => {
     assert.equal(store.get(clip.id), undefined);
     assert.deepEqual(await readdir(join(recordingsDir(), "jaime-1")), []);
     assert.equal((await call(`/api/recordings/${clip.id}`, { method: "DELETE" })).status, 404);
+  });
+
+  const asMember = (path: string, init: RequestInit = {}) =>
+    fetch(`${base}${path}`, {
+      ...init,
+      headers: { cookie: memberCookie, ...(init.headers as Record<string, string> | undefined) },
+      redirect: "manual",
+    });
+  const memberStatus = async () =>
+    ((await (await asMember("/api/me")).json()) as { status: MemberStatus }).status;
+  const costOf = async (response: Response) => {
+    assert.ok(response.ok, `expected success, got ${response.status}`);
+    return ((await response.json()) as { cost: number }).cost;
+  };
+  const errorOf = async (response: Response) =>
+    ((await response.json()) as { error: string }).error;
+  const otherClip = async (name: string) => {
+    await mkdir(join(recordingsDir(), "pal-3"), { recursive: true });
+    await writeFile(join(recordingsDir(), "pal-3", `${name}.ogg`), "OggS-pal");
+    return publishClip(
+      store,
+      newClip(`pal-3/${name}.ogg`, { userId: TOP_ID, username: "pal", startedAtMs: clock }),
+      `${name} said something`,
+    );
+  };
+
+  it("refuses members everything but playing, adding, and deleting recordings", async () => {
+    const owned: [string, string][] = [
+      ["PUT", "/api/soundboard"],
+      ["POST", "/api/soundboard/stop"],
+      ["PUT", "/api/sounds?name=x.mp3"],
+      ["DELETE", "/api/sounds?path=x.mp3"],
+      ["POST", "/api/sounds/delete"],
+      ["POST", "/api/sounds/rename"],
+      ["POST", "/api/sounds/edit?path=x.mp3"],
+      ["POST", "/api/sounds/preview?path=x.mp3"],
+      ["PUT", "/api/sounds/favorite"],
+      ["POST", "/api/recordings/delete"],
+      ["POST", "/api/recordings/1/edit"],
+      ["POST", "/api/recordings/1/preview"],
+      ["PUT", "/api/recordings/1/favorite"],
+      ["GET", "/api/previews/0123456789abcdef01234567"],
+    ];
+    for (const [method, path] of owned) {
+      const response = await asMember(path, { method, body: method === "GET" ? null : "{}" });
+      assert.equal(response.status, 403, `${method} ${path}`);
+    }
+    for (const path of ["/", "/api/sounds", "/api/recordings", "/api/recordings/users"]) {
+      assert.equal((await asMember(path)).status, 200, path);
+    }
+    assert.equal((await asMember("/api/soundboard")).status, 200);
+  });
+
+  it("gives members gold from XP and allowances scaled to the top non-owner level", async () => {
+    const status = await memberStatus();
+    const xp = totalXpForLevel(10) + 300;
+    assert.deepEqual(
+      [status.level, status.topLevel, status.xp, status.gold, status.xpToNextGold],
+      [10, 20, xp, Math.floor(xp / 500), 500 - (xp % 500)],
+    );
+    assert.deepEqual(status.play, {
+      free: true,
+      cost: 0,
+      paidToday: 0,
+      freeEveryMs: 60 * 60_000,
+      nextFreeAtMs: clock,
+    });
+    assert.deepEqual(status.add, {
+      free: true,
+      cost: 0,
+      paidToday: 0,
+      freePerDay: 2,
+      freeLeftToday: 2,
+    });
+    assert.deepEqual(status.remove, {
+      free: true,
+      cost: 0,
+      paidToday: 0,
+      freePerDay: 1,
+      freeLeftToday: 1,
+    });
+  });
+
+  it("charges members doubling gold for plays past the free rate and refunds failed ones", async () => {
+    await call("/api/sounds?name=horn.mp3", { method: "PUT", body: "AUDIO" });
+    const play = () =>
+      asMember("/api/soundboard/play", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: "horn.mp3" }),
+      });
+    controlCalls.length = 0;
+    assert.equal(await costOf(await play()), 0);
+    assert.equal(await costOf(await play()), 1);
+    botBusy = true;
+    const busy = await play();
+    assert.equal(busy.status, 409);
+    assert.match(await errorOf(busy), /another sound is playing/);
+    botBusy = false;
+    botConnected = false;
+    assert.equal((await play()).status, 409);
+    botConnected = true;
+    const afterRefunds = await memberStatus();
+    assert.deepEqual(
+      [afterRefunds.gold, afterRefunds.play.cost, afterRefunds.play.paidToday],
+      [3, 2, 1],
+    );
+    assert.equal(afterRefunds.play.nextFreeAtMs, clock + 60 * 60_000);
+    assert.equal(await costOf(await play()), 2);
+    const broke = await play();
+    assert.equal(broke.status, 402);
+    assert.match(await errorOf(broke), /costs 4 gold and you have 1/);
+    clock += 60 * 60_000;
+    assert.equal(await costOf(await play()), 0);
+    assert.deepEqual(controlCalls, Array(6).fill("play horn.mp3 politely"));
+  });
+
+  it("lets members add recordings to sounds free a few times a day, then for gold", async () => {
+    const ids = [await otherClip("x"), await otherClip("y"), await otherClip("z")];
+    const add = (id: number | undefined) =>
+      asMember(`/api/recordings/${String(id)}/sound`, { method: "POST" });
+    assert.equal(await costOf(await add(ids[0])), 0);
+    assert.equal((await add(ids[0])).status, 409);
+    assert.equal(await costOf(await add(ids[1])), 0);
+    const broke = await add(ids[2]);
+    assert.equal(broke.status, 402);
+    assert.match(await errorOf(broke), /costs 10 gold/);
+    assert.equal(store.get(ids[2] ?? 0)?.soundFile, undefined);
+    const status = await memberStatus();
+    assert.deepEqual([status.add.freeLeftToday, status.add.cost], [0, 10]);
+    clock += 24 * 60 * 60_000;
+    assert.equal(await costOf(await add(ids[2])), 0);
+  });
+
+  it("lets members delete recordings not in sounds, their own always free", async () => {
+    const [inSounds] = store.list({ userId: TOP_ID, limit: 1 });
+    assert.ok(inSounds?.soundFile !== undefined);
+    const doomed = await otherClip("p");
+    const spared = await otherClip("q");
+    await mkdir(join(recordingsDir(), "gjp-2"), { recursive: true });
+    await writeFile(join(recordingsDir(), "gjp-2", "me.ogg"), "OggS-me");
+    const mine = publishClip(store, newClip("gjp-2/me.ogg", { userId: MEMBER_ID }), "my bad");
+    const remove = (id: number) => asMember(`/api/recordings/${id}`, { method: "DELETE" });
+
+    assert.equal((await remove(inSounds.id)).status, 403);
+    assert.equal(await costOf(await remove(doomed)), 0);
+    assert.equal(store.get(doomed), undefined);
+    assert.deepEqual((await readdir(join(recordingsDir(), "pal-3"))).includes("p.ogg"), false);
+    const broke = await remove(spared);
+    assert.equal(broke.status, 402);
+    assert.match(await errorOf(broke), /costs 5 gold/);
+    assert.ok(store.get(spared));
+    assert.equal(await costOf(await remove(mine)), 0);
+    assert.equal(store.get(mine), undefined);
+    assert.equal((await memberStatus()).remove.freeLeftToday, 0);
   });
 });
