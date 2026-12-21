@@ -4,8 +4,19 @@ import type { MemberAction, UsageLedger } from "./usage-ledger.ts";
 
 export const XP_PER_GOLD = 500;
 export const TOP_FREE_PLAY_INTERVAL_MS = 30 * 60_000;
-export const TOP_FREE_PER_DAY: Readonly<Record<"add" | "remove", number>> = { add: 3, remove: 2 };
-export const BASE_COST: Readonly<Record<MemberAction, number>> = { play: 1, add: 10, remove: 5 };
+export type QuotaAction = Exclude<MemberAction, "play">;
+export const TOP_FREE_PER_DAY: Readonly<Record<QuotaAction, number>> = {
+  add: 3,
+  remove: 2,
+  skip: 3,
+};
+export const BASE_COST: Readonly<Record<MemberAction, number>> = {
+  play: 1,
+  add: 10,
+  remove: 5,
+  skip: 5,
+};
+export const TOP_SOUND_CAP = 10;
 const MAX_DOUBLINGS = 30;
 
 export class AllowanceError extends Error {
@@ -30,8 +41,12 @@ export function freePlayIntervalMs(scale: number): number | undefined {
   return scale > 0 ? Math.round(TOP_FREE_PLAY_INTERVAL_MS / scale) : undefined;
 }
 
-export function freePerDay(action: "add" | "remove", scale: number): number {
+export function freePerDay(action: QuotaAction, scale: number): number {
   return Math.round(TOP_FREE_PER_DAY[action] * scale);
+}
+
+export function soundCap(scale: number): number {
+  return Math.max(1, Math.round(TOP_SOUND_CAP * scale));
 }
 
 export function paidCost(action: MemberAction, paidToday: number): number {
@@ -63,6 +78,13 @@ export interface MemberStatus {
   readonly play: PlayAllowance;
   readonly add: QuotaAllowance;
   readonly remove: QuotaAllowance;
+  readonly skip: QuotaAllowance;
+  readonly sounds: SoundAllowance;
+}
+
+export interface SoundAllowance {
+  readonly owned: number;
+  readonly cap: number;
 }
 
 export interface Charge {
@@ -73,6 +95,7 @@ export interface Charge {
 export interface AllowanceDeps {
   readonly leveling: Pick<LevelingStore, "getUser" | "getTopLevel">;
   readonly ledger: UsageLedger;
+  readonly soundsOwnedBy: (userId: string) => number;
   readonly guildId: string;
   readonly ownerId: string;
   readonly timeZone: string;
@@ -101,7 +124,7 @@ export class Allowance {
       interval === undefined ? null : lastFree === undefined ? now : lastFree + interval;
     const playFree = nextFreeAtMs !== null && nextFreeAtMs <= now;
 
-    const quota = (action: "add" | "remove"): QuotaAllowance => {
+    const quota = (action: QuotaAction): QuotaAllowance => {
       const used = ledger.day(userId, action, dayKey);
       const perDay = freePerDay(action, scale);
       const left = Math.max(0, perDay - used.free);
@@ -129,6 +152,8 @@ export class Allowance {
       },
       add: quota("add"),
       remove: quota("remove"),
+      skip: quota("skip"),
+      sounds: { owned: this.#deps.soundsOwnedBy(userId), cap: soundCap(scale) },
     };
   }
 

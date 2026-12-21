@@ -11,6 +11,7 @@ import {
   freePlayIntervalMs,
   goldEarned,
   paidCost,
+  soundCap,
 } from "../src/web/allowance.ts";
 import { UsageLedger } from "../src/web/usage-ledger.ts";
 
@@ -19,7 +20,7 @@ const OWNER = "100000000000000001";
 const TOP = "300000000000000003";
 const NOON = Date.UTC(2026, 11, 18, 17, 0);
 
-function setup(levels: Record<string, number>) {
+function setup(levels: Record<string, number>, owned: Record<string, number> = {}) {
   const db = new DatabaseSync(":memory:");
   const leveling = new LevelingStore(db);
   for (const [userId, level] of Object.entries(levels)) {
@@ -35,6 +36,7 @@ function setup(levels: Record<string, number>) {
   const allowance = new Allowance({
     leveling,
     ledger: new UsageLedger(db),
+    soundsOwnedBy: (userId) => owned[userId] ?? 0,
     guildId: GUILD,
     ownerId: OWNER,
     timeZone: LEVELING_CONFIG.weeklyTimeZone,
@@ -63,6 +65,14 @@ describe("allowance policy", () => {
       [1, 0.75, 0.25, 0.2, 0].map((scale) => freePerDay("remove", scale)),
       [2, 2, 1, 0, 0],
     );
+    assert.deepEqual(
+      [1, 0.5, 1 / 6, 0.1, 0].map((scale) => freePerDay("skip", scale)),
+      [3, 2, 1, 0, 0],
+    );
+  });
+
+  it("caps owned sounds by level, from 10 at the top down to 1", () => {
+    assert.deepEqual([1, 0.5, 0.26, 0.04, 0].map(soundCap), [10, 5, 3, 1, 1]);
   });
 
   it("doubles the price of each paid use of an action within a day", () => {
@@ -76,6 +86,10 @@ describe("allowance policy", () => {
     );
     assert.deepEqual(
       [0, 1, 2].map((paid) => paidCost("remove", paid)),
+      [5, 10, 20],
+    );
+    assert.deepEqual(
+      [0, 1, 2].map((paid) => paidCost("skip", paid)),
       [5, 10, 20],
     );
     assert.ok(Number.isSafeInteger(paidCost("add", 1_000)));
@@ -121,6 +135,20 @@ describe("Allowance", () => {
     const tomorrow = NOON + 24 * 60 * 60_000;
     const next = allowance.status(TOP, tomorrow);
     assert.deepEqual([next.add.freeLeftToday, next.add.paidToday, next.gold], [3, 0, gold - 30]);
+  });
+
+  it("gives skips their own daily quota and reports owned sounds against the cap", () => {
+    const { allowance } = setup({ [OWNER]: 90, [TOP]: 40, "5": 20 }, { "5": 4 });
+    const half = allowance.status("5", NOON);
+    assert.deepEqual([half.skip.freePerDay, half.skip.cost], [2, 0]);
+    assert.deepEqual(half.sounds, { owned: 4, cap: 5 });
+    const costs = [1, 2, 3].map((n) => allowance.charge("5", "skip", "vid", NOON + n).cost);
+    assert.deepEqual(costs, [0, 0, 5]);
+    assert.deepEqual(
+      [allowance.status("5", NOON).skip.cost, allowance.status("5", NOON).gold],
+      [10, 9],
+    );
+    assert.equal(allowance.status("5", NOON).add.freeLeftToday, 2, "skips leave adds alone");
   });
 
   it("makes the next free play wait the member's interval after the last free one", () => {

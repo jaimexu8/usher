@@ -1,3 +1,6 @@
+import type { MusicState, QueuedTrack, Requester } from "../voice/music.ts";
+import type { YoutubeTrack } from "../voice/youtube.ts";
+
 export class VoiceControlError extends Error {
   readonly status: number;
 
@@ -10,7 +13,13 @@ export class VoiceControlError extends Error {
 export interface VoiceControl {
   play(path: string, interrupt: boolean): Promise<void>;
   stop(): Promise<void>;
-  reschedule(): Promise<void>;
+  applySettings(): Promise<void>;
+  music(): Promise<MusicState>;
+  queueMusic(tracks: readonly YoutubeTrack[], requestedBy: Requester): Promise<QueuedTrack[]>;
+  removeMusic(queueId: number): Promise<QueuedTrack>;
+  pauseMusic(paused: boolean): Promise<MusicState>;
+  clearMusic(): Promise<number>;
+  moveMusic(queueId: number, index: number): Promise<MusicState>;
 }
 
 export class VoiceControlClient implements VoiceControl {
@@ -24,32 +33,66 @@ export class VoiceControlClient implements VoiceControl {
     this.#fetch = fetchImpl;
   }
 
-  play(path: string, interrupt: boolean): Promise<void> {
-    return this.#post("/play", { path, interrupt });
+  async play(path: string, interrupt: boolean): Promise<void> {
+    await this.#request("/play", { path, interrupt });
   }
 
-  stop(): Promise<void> {
-    return this.#post("/stop", {});
+  async stop(): Promise<void> {
+    await this.#request("/stop", {});
   }
 
-  reschedule(): Promise<void> {
-    return this.#post("/reschedule", {});
+  async applySettings(): Promise<void> {
+    await this.#request("/settings", {});
   }
 
-  async #post(route: string, body: Record<string, string | boolean>): Promise<void> {
+  async music(): Promise<MusicState> {
+    return (await this.#request("/music")) as MusicState;
+  }
+
+  async queueMusic(
+    tracks: readonly YoutubeTrack[],
+    requestedBy: Requester,
+  ): Promise<QueuedTrack[]> {
+    const reply = (await this.#request("/music/queue", { tracks, requestedBy })) as {
+      queued: QueuedTrack[];
+    };
+    return reply.queued;
+  }
+
+  async removeMusic(queueId: number): Promise<QueuedTrack> {
+    return ((await this.#request("/music/remove", { queueId })) as { removed: QueuedTrack })
+      .removed;
+  }
+
+  async pauseMusic(paused: boolean): Promise<MusicState> {
+    return (await this.#request("/music/pause", { paused })) as MusicState;
+  }
+
+  async clearMusic(): Promise<number> {
+    return ((await this.#request("/music/clear", {})) as { cleared: number }).cleared;
+  }
+
+  async moveMusic(queueId: number, index: number): Promise<MusicState> {
+    return (await this.#request("/music/move", { queueId, index })) as MusicState;
+  }
+
+  async #request(route: string, body?: unknown): Promise<unknown> {
     let response: Response;
     try {
       response = await this.#fetch(new URL(route, this.#url), {
-        method: "POST",
-        headers: { authorization: `Bearer ${this.#token}`, "content-type": "application/json" },
-        body: JSON.stringify(body),
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          authorization: `Bearer ${this.#token}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: AbortSignal.timeout(5_000),
       });
     } catch {
       throw new VoiceControlError(503, "the bot is not reachable");
     }
-    if (response.ok) return;
     const reply = (await response.json().catch(() => ({}))) as { error?: unknown };
+    if (response.ok) return reply;
     const message = typeof reply.error === "string" ? reply.error : "the bot refused the request";
     throw new VoiceControlError(response.status === 401 ? 502 : response.status, message);
   }

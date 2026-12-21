@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readdir, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import {
   AudioPlayerStatus,
   StreamType,
+  VoiceConnectionStatus,
   createAudioResource,
   type AudioPlayer,
   type AudioResource,
@@ -34,17 +35,22 @@ import {
 } from "../src/voice/recorder.ts";
 import type { AddressInfo } from "node:net";
 import { startVoiceControl } from "../src/voice/control-http.ts";
+import { MusicPlayer, type MusicPlayerControl, type QueuedTrack } from "../src/voice/music.ts";
+import { VoiceOutput, type OutputConnection } from "../src/voice/output.ts";
 import {
-  DEFAULT_SOUNDBOARD_SETTINGS,
-  Soundboard,
-  listSounds,
-  pickSound,
-  randomDelayMs,
-  readSoundboardSettings,
-  saveSoundboardSettings,
-  soundFilePath,
-  type PlayResult,
-} from "../src/voice/soundboard.ts";
+  RECORDING_KEY,
+  readRecordingEnabled,
+  saveRecordingEnabled,
+} from "../src/voice/settings.ts";
+import { Soundboard, soundFilePath, type PlayResult } from "../src/voice/soundboard.ts";
+import {
+  MAX_TRACK_MS,
+  Youtube,
+  YoutubeError,
+  lookupFromInfo,
+  parseYoutubeLink,
+  type YoutubeTrack,
+} from "../src/voice/youtube.ts";
 
 interface OggPage {
   readonly flags: number;
@@ -189,7 +195,9 @@ async function listClips(root: string): Promise<Map<string, string[]>> {
 }
 
 describe("VoiceRecorder", () => {
-  async function setup(options: { maxClipMs?: number; onClip?: (clip: SavedClip) => void } = {}) {
+  async function setup(
+    options: { maxClipMs?: number; enabled?: boolean; onClip?: (clip: SavedClip) => void } = {},
+  ) {
     const root = await mkdtemp(join(tmpdir(), "usher-rec-"));
     let now = Date.UTC(2026, 11, 16, 12, 0, 0);
     const recorder = new VoiceRecorder({
@@ -248,6 +256,33 @@ describe("VoiceRecorder", () => {
     }
   });
 
+  it("records nothing while turned off and picks up again when turned back on", async () => {
+    const saved: SavedClip[] = [];
+    const { root, recorder, receiver, advance } = await setup({
+      enabled: false,
+      onClip: (clip) => saved.push(clip),
+    });
+    try {
+      const speech = Array.from({ length: 40 }, () => SPEECH);
+      receiver.speaking.emit("start", "1");
+      assert.equal(receiver.streams.has("1"), false, "no audio is subscribed while off");
+
+      recorder.setEnabled(true);
+      await receiver.say("1", speech, advance);
+      recorder.setEnabled(false);
+      assert.equal(receiver.streams.get("1")?.destroyed, true, "turning off ends open clips");
+      receiver.streams.delete("1");
+      receiver.speaking.emit("start", "1");
+      assert.equal(receiver.streams.has("1"), false);
+      await recorder.stop();
+
+      assert.equal(saved.length, 1, "speech before turning off is kept");
+      assert.equal((await listClips(join(root, "recordings"))).get("user1-1")?.length, 1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("drops clips with too little speech and fills pauses with silence", async () => {
     const { root, recorder, receiver, advance } = await setup();
     try {
@@ -301,126 +336,308 @@ describe("VoiceRecorder", () => {
   });
 });
 
-describe("soundboard helpers", () => {
-  it("lists only audio files and treats a missing directory as empty", async () => {
-    const root = await mkdtemp(join(tmpdir(), "usher-sounds-"));
-    try {
-      await writeFile(join(root, "b.MP3"), "");
-      await writeFile(join(root, "a.wav"), "");
-      await writeFile(join(root, "notes.txt"), "");
-      await writeFile(join(root, ".gitkeep"), "");
-      await mkdir(join(root, "dir.mp3"));
-      assert.deepEqual(await listSounds(root), [join(root, "a.wav"), join(root, "b.MP3")]);
-      assert.deepEqual(await listSounds(join(root, "missing")), []);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+class FakePlayer extends EventEmitter {
+  state: { status: AudioPlayerStatus; resource?: { playbackDuration: number } } = {
+    status: AudioPlayerStatus.Idle,
+  };
+  readonly played: unknown[] = [];
 
-  it("never repeats the previous sound when there is a choice", () => {
-    assert.equal(
-      pickSound(["a", "b"], "a", () => 0),
-      "b",
-    );
-    assert.equal(
-      pickSound(["a", "b"], "b", () => 0.99),
-      "a",
-    );
-    assert.equal(
-      pickSound(["a"], "a", () => 0.5),
-      "a",
-    );
-    assert.equal(
-      pickSound([], undefined, () => 0.5),
-      undefined,
-    );
-  });
+  #set(next: FakePlayer["state"]): void {
+    const old = this.state;
+    this.state = next;
+    this.emit("stateChange", old, next);
+  }
 
-  it("spreads delays across the configured range", () => {
+  play(resource: AudioResource): void {
+    this.played.push(resource.metadata);
+    this.#set({ status: AudioPlayerStatus.Playing, resource: { playbackDuration: 0 } });
+  }
+
+  end(playbackDuration: number): void {
+    const old = { ...this.state, resource: { playbackDuration } };
+    this.state = { status: AudioPlayerStatus.Idle };
+    this.emit("stateChange", old, this.state);
+  }
+
+  stop(): boolean {
+    if (this.state.status === AudioPlayerStatus.Idle) return false;
+    this.end(this.state.resource?.playbackDuration ?? 0);
+    return true;
+  }
+
+  pause(): boolean {
+    if (this.state.status !== AudioPlayerStatus.Playing) return false;
+    this.#set({ ...this.state, status: AudioPlayerStatus.Paused });
+    return true;
+  }
+
+  unpause(): boolean {
+    if (this.state.status !== AudioPlayerStatus.Paused) return false;
+    this.#set({ ...this.state, status: AudioPlayerStatus.Playing });
+    return true;
+  }
+}
+
+function fakeConnection(status: VoiceConnectionStatus = VoiceConnectionStatus.Ready) {
+  const subscribed: unknown[] = [];
+  const connection = {
+    state: { status },
+    subscribe: (player: unknown) => {
+      subscribed.push(player);
+      return undefined;
+    },
+  };
+  return {
+    connection: connection as unknown as OutputConnection & { state: { status: string } },
+    subscribed,
+  };
+}
+
+const resourceFor = (metadata: unknown) =>
+  createAudioResource(Readable.from([]), { inputType: StreamType.Opus, metadata });
+
+describe("VoiceOutput and Soundboard", () => {
+  it("gives a sound the connection while it plays and hands it back to music after", () => {
+    const sound = new FakePlayer();
+    const music = new FakePlayer();
+    const output = new VoiceOutput({
+      sound: sound as unknown as AudioPlayer,
+      music: music as unknown as AudioPlayer,
+    });
+    const soundboard = new Soundboard({
+      output,
+      log: silentLogger,
+      createResource: (file) => resourceFor(file),
+    });
+    assert.equal(soundboard.playNow("a.mp3", true), "disconnected", "no connection yet");
+
+    const { connection, subscribed } = fakeConnection();
+    output.attach(connection);
+    assert.deepEqual(subscribed, [music]);
+
+    assert.equal(soundboard.playNow("a.mp3", false), "playing");
+    assert.deepEqual(subscribed, [music, sound]);
+    assert.equal(soundboard.playNow("b.mp3", false), "busy");
+    assert.equal(soundboard.playNow("b.mp3", true), "playing");
+    sound.end(500);
+    assert.equal(subscribed.at(-1), music);
+    assert.deepEqual(sound.played, ["a.mp3", "b.mp3"]);
+
+    connection.state.status = VoiceConnectionStatus.Signalling;
+    assert.equal(output.connected(), true);
     assert.equal(
-      randomDelayMs(300_000, 900_000, () => 0),
-      300_000,
+      soundboard.playNow("a.mp3", true),
+      "disconnected",
+      "sounds need a ready connection",
     );
-    assert.equal(
-      randomDelayMs(300_000, 900_000, () => 0.5),
-      600_000,
-    );
-    assert.equal(
-      randomDelayMs(300_000, 900_000, () => 0.25),
-      450_000,
-    );
+    connection.state.status = VoiceConnectionStatus.Destroyed;
+    assert.equal(output.connected(), false);
   });
 });
 
-describe("Soundboard", () => {
-  it("plays a random sound on each tick only when someone is listening and it is not paused", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const root = await mkdtemp(join(tmpdir(), "usher-sounds-"));
-    try {
-      await writeFile(join(root, "a.mp3"), "");
-      await writeFile(join(root, "b.mp3"), "");
-      const played: string[] = [];
-      const player = Object.assign(new EventEmitter(), {
-        state: { status: AudioPlayerStatus.Idle },
-        playable: [{}],
-        play: (resource: AudioResource<string>) => {
-          played.push(resource.metadata);
-        },
-        stop: () => true,
-      });
-      let listening = true;
-      let paused = false;
-      let minMinutes = 1;
-      const soundboard = new Soundboard({
-        dir: root,
-        log: silentLogger,
-        hasListeners: () => listening,
-        settings: () => ({ paused, minMinutes, maxMinutes: 30 }),
-        player: player as unknown as AudioPlayer,
-        createResource: (file) =>
-          createAudioResource(Readable.from([]), { inputType: StreamType.Opus, metadata: file }),
-        random: () => 0,
-      });
-      soundboard.start();
+describe("MusicPlayer", () => {
+  const track = (id: string, durationMs = 200_000): YoutubeTrack => ({
+    id: id.padEnd(11, "x"),
+    title: id,
+    channel: null,
+    durationMs,
+  });
+  const alice = { id: "1", username: "alice" };
+  const bob = { id: "2", username: "bob" };
 
-      const fire = async (expectPlays: number, ms = 60_000) => {
-        t.mock.timers.tick(ms);
-        for (let i = 0; i < 1_000 && played.length < expectPlays; i++) await tick();
-        for (let i = 0; i < 5; i++) await tick();
-      };
-      await fire(1);
-      paused = true;
-      await fire(1);
-      paused = false;
-      await fire(2);
-      listening = false;
-      await fire(2);
-      listening = true;
-      minMinutes = 10;
-      await fire(3);
-      assert.equal(played.length, 3, "the tick already scheduled keeps its 1 minute delay");
-      await fire(4, 9 * 60_000);
-      assert.equal(played.length, 3, "the next 10 minute delay has not elapsed");
-      minMinutes = 2;
-      soundboard.reschedule();
-      await fire(4, 2 * 60_000);
-      assert.equal(played.length, 4, "reschedule applies the new delay at once");
+  function setup() {
+    const player = new FakePlayer();
+    let connected = true;
+    const music = new MusicPlayer({
+      player: player as unknown as AudioPlayer,
+      createResource: (queued) =>
+        createAudioResource(Readable.from([]), { inputType: StreamType.Opus, metadata: queued }),
+      isConnected: () => connected,
+      log: silentLogger,
+    });
+    const titles = () => player.played.map((queued) => (queued as QueuedTrack).title);
+    const setConnected = (value: boolean) => {
+      connected = value;
+    };
+    return { player, music, titles, setConnected };
+  }
 
-      assert.equal(soundboard.playNow(join(root, "a.mp3"), false), "playing");
-      player.state = { status: AudioPlayerStatus.Playing };
-      assert.equal(soundboard.playNow(join(root, "b.mp3"), false), "busy");
-      assert.equal(soundboard.playNow(join(root, "b.mp3"), true), "playing");
-      player.state = { status: AudioPlayerStatus.Idle };
-      player.playable = [];
-      assert.equal(soundboard.playNow(join(root, "a.mp3"), true), "disconnected");
-      await fire(7, 2 * 60_000);
-      soundboard.stop();
+  it("plays the queue in order, skips, removes, moves, and clears", () => {
+    const { player, music, titles } = setup();
+    const [a] = music.enqueue([track("a")], alice);
+    const [b, c, d] = music.enqueue([track("b"), track("c"), track("d")], bob);
+    assert.ok(a && b && c && d);
+    assert.deepEqual(titles(), ["a"]);
+    assert.equal(music.state().current?.queueId, a.queueId);
+    assert.deepEqual(
+      music.state().queue.map((queued) => queued.title),
+      ["b", "c", "d"],
+    );
 
-      const [a, b] = [join(root, "a.mp3"), join(root, "b.mp3")];
-      assert.deepEqual(played, [a, b, a, b, a, b]);
-    } finally {
-      await rm(root, { recursive: true, force: true });
+    assert.equal(music.move(d.queueId, 0), true);
+    assert.equal(music.remove(c.queueId)?.title, "c");
+    assert.equal(music.remove(c.queueId), undefined);
+    assert.equal(music.remove(a.queueId)?.title, "a", "removing the current track skips it");
+    assert.deepEqual(titles(), ["a", "d"]);
+    player.end(200_000);
+    assert.deepEqual(titles(), ["a", "d", "b"]);
+    assert.equal(music.state().current?.requestedBy.username, "bob");
+
+    music.enqueue([track("e"), track("f")], alice);
+    assert.equal(music.clear(), 2);
+    player.end(200_000);
+    assert.equal(music.state().current, null);
+  });
+
+  it("holds the next track while paused and pauses music that resumes during a pause", () => {
+    const { player, music, titles } = setup();
+    music.enqueue([track("a"), track("b")], alice);
+    music.setPaused(true);
+    assert.equal(player.state.status, AudioPlayerStatus.Paused);
+    assert.equal(music.state().paused, true);
+    player.end(200_000);
+    assert.deepEqual(titles(), ["a"], "nothing new starts while paused");
+    music.setPaused(false);
+    assert.deepEqual(titles(), ["a", "b"]);
+    music.setPaused(true);
+    music.setPaused(false);
+    assert.equal(player.state.status, AudioPlayerStatus.Playing);
+  });
+
+  it("waits for a connection and replays a track cut short while disconnected", () => {
+    const { player, music, titles, setConnected } = setup();
+    setConnected(false);
+    music.enqueue([track("a"), track("b")], alice);
+    assert.deepEqual(titles(), []);
+    setConnected(true);
+    music.wake();
+    assert.deepEqual(titles(), ["a"]);
+    setConnected(false);
+    player.end(30_000);
+    assert.equal(music.state().current, null);
+    assert.deepEqual(
+      music.state().queue.map((queued) => queued.title),
+      ["a", "b"],
+    );
+    setConnected(true);
+    music.wake();
+    assert.deepEqual(titles(), ["a", "a"]);
+    player.end(200_000);
+    assert.deepEqual(titles(), ["a", "a", "b"]);
+  });
+
+  it("refuses tracks once the queue is full", () => {
+    const { music } = setup();
+    const many = Array.from({ length: 250 }, (_, i) => track(`t${i}`));
+    assert.equal(music.enqueue(many, alice).length, 200);
+    assert.equal(music.state().queue.length, 199, "the first one is playing");
+    assert.equal(music.enqueue([track("one more")], alice).length, 1);
+    assert.throws(() => music.enqueue([track("late")], alice), /queue is full/);
+  });
+});
+
+describe("YouTube lookups", () => {
+  it("accepts only YouTube video and playlist links", () => {
+    const video = { kind: "video", id: "dQw4w9WgXcQ" };
+    assert.deepEqual(parseYoutubeLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=4"), video);
+    assert.deepEqual(
+      parseYoutubeLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"),
+      video,
+    );
+    assert.deepEqual(parseYoutubeLink("https://youtu.be/dQw4w9WgXcQ?si=x"), video);
+    assert.deepEqual(parseYoutubeLink("https://m.youtube.com/shorts/dQw4w9WgXcQ"), video);
+    assert.deepEqual(parseYoutubeLink("https://music.youtube.com/watch?v=dQw4w9WgXcQ"), video);
+    assert.deepEqual(
+      parseYoutubeLink("https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"),
+      { kind: "playlist", list: "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI" },
+    );
+    for (const bad of [
+      "never gonna give you up",
+      "https://evil.example/watch?v=dQw4w9WgXcQ",
+      "https://www.youtube.com/watch?v=short",
+      "file:///etc/passwd",
+      "https://www.youtube.com/@channel",
+    ]) {
+      assert.equal(parseYoutubeLink(bad), undefined, bad);
     }
+  });
+
+  it("reads videos and playlists from yt-dlp and skips live and overlong ones", () => {
+    const entry = (id: string, duration: unknown, extra: Record<string, unknown> = {}) => ({
+      id: id.padEnd(11, "x"),
+      title: ` ${id} `,
+      duration,
+      channel: "chan",
+      ...extra,
+    });
+    assert.deepEqual(lookupFromInfo(entry("solo", 213)), {
+      tracks: [{ id: "soloxxxxxxx", title: "solo", channel: "chan", durationMs: 213_000 }],
+      skipped: 0,
+    });
+    const lookup = lookupFromInfo({
+      _type: "playlist",
+      entries: [
+        entry("ok", 60),
+        entry("long", MAX_TRACK_MS / 1000 + 1),
+        entry("live", null, { live_status: "is_live" }),
+        entry("unknown", null),
+        { id: "../../etc", title: "bad", duration: 10 },
+      ],
+    });
+    assert.deepEqual(
+      lookup.tracks.map((t) => t.title),
+      ["ok"],
+    );
+    assert.equal(lookup.skipped, 3);
+  });
+
+  it("searches and resolves with fixed yt-dlp arguments and reports failures", async () => {
+    const calls: string[][] = [];
+    let output = JSON.stringify({ entries: [{ id: "dQw4w9WgXcQ", title: "Rick", duration: 213 }] });
+    const youtube = new Youtube({
+      log: silentLogger,
+      run: (args) => {
+        calls.push([...args]);
+        return output === "fail" ? Promise.reject(new Error("HTTP 429")) : Promise.resolve(output);
+      },
+    });
+    assert.equal((await youtube.search("  rick\nastley ")).length, 1);
+    assert.deepEqual(calls[0], ["--flat-playlist", "-J", "ytsearch5:rick astley"]);
+    await youtube.resolve("https://youtu.be/dQw4w9WgXcQ");
+    assert.deepEqual(calls[1], [
+      "--flat-playlist",
+      "-J",
+      "--no-playlist",
+      "--",
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    ]);
+    await youtube.resolve(
+      "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+    );
+    assert.deepEqual(calls[2]?.slice(2, 4), ["--playlist-items", "1:50"]);
+
+    const rejects = async (run: Promise<unknown>, status: number, message: RegExp) => {
+      await assert.rejects(run, (error: unknown) => {
+        assert.ok(error instanceof YoutubeError);
+        assert.equal(error.status, status);
+        assert.match(error.message, message);
+        return true;
+      });
+    };
+    await rejects(youtube.resolve("not a link"), 400, /not a YouTube/);
+    await rejects(youtube.search("   "), 400, /type something/);
+    output = JSON.stringify({
+      id: "dQw4w9WgXcQ",
+      title: "Live",
+      duration: null,
+      live_status: "is_live",
+    });
+    await rejects(youtube.resolve("https://youtu.be/dQw4w9WgXcQ"), 422, /live streams/);
+    output = "fail";
+    await rejects(youtube.search("rick"), 502, /could not search/);
+    output = "<html>";
+    await rejects(youtube.search("rick"), 502, /could not search/);
+    assert.equal(calls.length, 6, "an empty search never runs yt-dlp");
   });
 });
 
@@ -470,8 +687,8 @@ describe("VoiceAnchor onConnection", () => {
   });
 });
 
-describe("soundboard settings", () => {
-  it("round-trips through the key-value store and falls back to defaults on bad values", () => {
+describe("voice settings", () => {
+  it("keeps recording off until it is turned on and round-trips the toggle", () => {
     const values = new Map<string, string>();
     const store = {
       getValue: (key: string) => values.get(key),
@@ -479,18 +696,12 @@ describe("soundboard settings", () => {
         values.set(key, value);
       },
     };
-    assert.deepEqual(readSoundboardSettings(store), DEFAULT_SOUNDBOARD_SETTINGS);
-    saveSoundboardSettings(store, { paused: true, minMinutes: 2, maxMinutes: 3 });
-    assert.deepEqual(readSoundboardSettings(store), { paused: true, minMinutes: 2, maxMinutes: 3 });
-    assert.throws(() => {
-      saveSoundboardSettings(store, { paused: false, minMinutes: 9, maxMinutes: 3 });
-    }, RangeError);
-    values.set("soundboard:min_minutes", "abc");
-    assert.deepEqual(readSoundboardSettings(store), {
-      paused: true,
-      minMinutes: 5,
-      maxMinutes: 15,
-    });
+    assert.equal(readRecordingEnabled(store), false);
+    saveRecordingEnabled(store, true);
+    assert.equal(values.get(RECORDING_KEY), "1");
+    assert.equal(readRecordingEnabled(store), true);
+    saveRecordingEnabled(store, false);
+    assert.equal(readRecordingEnabled(store), false);
   });
 
   it("only resolves sound files inside the sounds directory", () => {
@@ -502,11 +713,39 @@ describe("soundboard settings", () => {
 });
 
 describe("voice control server", () => {
-  it("plays, stops, and reschedules only for callers with the token", async () => {
+  it("plays sounds, applies settings, and drives the music queue only for callers with the token", async () => {
     const root = await mkdtemp(join(tmpdir(), "usher-control-"));
     await writeFile(join(root, "boom.mp3"), "");
     const calls: string[] = [];
     let result: PlayResult = "playing";
+    const queued: QueuedTrack = {
+      id: "dQw4w9WgXcQ",
+      title: "Rick",
+      channel: null,
+      durationMs: 213_000,
+      queueId: 7,
+      requestedBy: { id: "200000000000000002", username: "gjp" },
+    };
+    const music: MusicPlayerControl = {
+      state: () => ({ current: { ...queued, positionMs: 1_000 }, paused: false, queue: [] }),
+      enqueue: (tracks, requestedBy) => {
+        calls.push(`queue ${tracks.length} for ${requestedBy.username}`);
+        return tracks.map((track, i) => ({ ...track, queueId: i + 1, requestedBy }));
+      },
+      remove: (queueId) => {
+        calls.push(`remove ${queueId}`);
+        return queueId === 7 ? queued : undefined;
+      },
+      setPaused: (paused) => calls.push(`paused ${String(paused)}`),
+      clear: () => {
+        calls.push("clear");
+        return 3;
+      },
+      move: (queueId, index) => {
+        calls.push(`move ${queueId} to ${index}`);
+        return queueId === 7;
+      },
+    };
     const server = await startVoiceControl({
       host: "127.0.0.1",
       port: 0,
@@ -519,8 +758,9 @@ describe("voice control server", () => {
           return result;
         },
         stopPlayback: () => calls.push("stop"),
-        reschedule: () => calls.push("reschedule"),
       },
+      music,
+      applySettings: () => calls.push("settings"),
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const post = (route: string, body: unknown, token = "control-token-0123456789") =>
@@ -529,6 +769,8 @@ describe("voice control server", () => {
         headers: { authorization: `Bearer ${token}` },
         body: JSON.stringify(body),
       });
+    const track = { id: "dQw4w9WgXcQ", title: "Rick", channel: "Rick Astley", durationMs: 213_000 };
+    const requestedBy = { id: "200000000000000002", username: "gjp" };
     try {
       assert.equal(
         (await post("/play", { path: "boom.mp3" }, "wrong-token-0123456789")).status,
@@ -546,14 +788,52 @@ describe("voice control server", () => {
       assert.equal(refused.status, 409);
       assert.match(((await refused.json()) as { error: string }).error, /not connected/);
       assert.equal((await post("/stop", {})).status, 200);
-      assert.equal((await post("/reschedule", {})).status, 200);
+      assert.equal((await post("/settings", {})).status, 200);
+
+      const state = await fetch(`${base}/music`, {
+        headers: { authorization: "Bearer control-token-0123456789" },
+      });
+      assert.equal(
+        ((await state.json()) as { current: { positionMs: number } }).current.positionMs,
+        1_000,
+      );
+      assert.equal((await fetch(`${base}/music`)).status, 401);
+      const added = await post("/music/queue", { tracks: [track, track], requestedBy });
+      assert.equal(((await added.json()) as { queued: unknown[] }).queued.length, 2);
+      for (const bad of [
+        { tracks: [{ ...track, id: "../x" }], requestedBy },
+        { tracks: [{ ...track, durationMs: 16 * 60_000 }], requestedBy },
+        { tracks: [], requestedBy },
+        { tracks: [track], requestedBy: { id: "x", username: "gjp" } },
+      ]) {
+        assert.equal((await post("/music/queue", bad)).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await post("/music/remove", { queueId: 7 })).status, 200);
+      assert.equal((await post("/music/remove", { queueId: 8 })).status, 404);
+      assert.equal((await post("/music/remove", { queueId: "7" })).status, 400);
+      assert.equal((await post("/music/pause", { paused: true })).status, 200);
+      assert.equal((await post("/music/pause", { paused: "yes" })).status, 400);
+      assert.equal(
+        ((await (await post("/music/clear", {})).json()) as { cleared: number }).cleared,
+        3,
+      );
+      assert.equal((await post("/music/move", { queueId: 7, index: 0 })).status, 200);
+      assert.equal((await post("/music/move", { queueId: 9, index: 0 })).status, 404);
+
       const boom = join(root, "boom.mp3");
       assert.deepEqual(calls, [
         `play ${boom}`,
         `play ${boom} politely`,
         `play ${boom}`,
         "stop",
-        "reschedule",
+        "settings",
+        "queue 2 for gjp",
+        "remove 7",
+        "remove 8",
+        "paused true",
+        "clear",
+        "move 7 to 0",
+        "move 9 to 0",
       ]);
     } finally {
       await new Promise((resolve) => server.close(resolve));

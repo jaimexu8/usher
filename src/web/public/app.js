@@ -1,6 +1,8 @@
 /**
+ * @typedef {{ userId: string, username: string }} SoundOwner
  * @typedef {{ path: string, name: string, folder: "uploaded" | "recorded", sizeBytes: number,
- *   durationMs?: number, modifiedAtMs: number, favorite: boolean }} Sound
+ *   durationMs?: number, modifiedAtMs: number, favorite: boolean,
+ *   addedBy: SoundOwner | null }} Sound
  * @typedef {{ id: number, userId: string, username: string, avatarUrl: string | null,
  *   startedAtMs: number, durationMs: number, transcript: string | null,
  *   transcriptStatus: "done" | "failed", soundFile: string | null,
@@ -8,13 +10,14 @@
  * @typedef {{ userId: string, username: string, avatarUrl?: string, clipCount: number }} VoiceUser
  * @typedef {"off" | "light" | "strong"} NoiseLevel
  * @typedef {{ startMs: number, endMs: number, noise: NoiseLevel, clarity: boolean }} EditSpec
- * @typedef {"play" | "add" | "remove"} MemberAction
+ * @typedef {"play" | "add" | "remove" | "skip"} MemberAction
  * @typedef {{ free: boolean, cost: number, paidToday: number,
  *   freeEveryMs: number | null, nextFreeAtMs: number | null }} PlayAllowance
  * @typedef {{ free: boolean, cost: number, paidToday: number,
  *   freePerDay: number, freeLeftToday: number }} QuotaAllowance
  * @typedef {{ level: number, topLevel: number, xp: number, gold: number, xpToNextGold: number,
- *   play: PlayAllowance, add: QuotaAllowance, remove: QuotaAllowance }} MemberStatus
+ *   play: PlayAllowance, add: QuotaAllowance, remove: QuotaAllowance, skip: QuotaAllowance,
+ *   sounds: { owned: number, cap: number } }} MemberStatus
  * @typedef {{ user: { id: string, username: string, avatarUrl: string | null }, owner: boolean,
  *   status: MemberStatus | null }} Me
  */
@@ -27,6 +30,9 @@ const ICONS = {
   check: "M9.5 16.2 5.3 12l-1.4 1.4 5.6 5.6L20.1 8.4 18.7 7z",
   edit: "M4 17.25V20h2.75L16.8 9.95l-2.75-2.75zM19.7 7.04a1 1 0 0 0 0-1.41l-1.33-1.33a1 1 0 0 0-1.41 0l-1.2 1.2 2.75 2.75z",
   stop: "M7 7h10v10H7z",
+  skip: "M6 18l8.5-6L6 6zm10-12v12h2V6z",
+  up: "M7 14l5-5 5 5z",
+  down: "M7 10l5 5 5-5z",
   star: "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z",
   starOutline:
     "M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28z",
@@ -644,16 +650,27 @@ function selectBox(label) {
 
 /* ---------- Tabs ---------- */
 
-/** @type {"sounds" | "recordings"} */
+/** @typedef {"sounds" | "music" | "recordings"} TabName */
+
+/** @type {TabName} */
 let activeTab = "sounds";
 
-/** @param {"sounds" | "recordings"} name */
+/**
+ * @param {string | null} value
+ * @returns {TabName}
+ */
+function tabName(value) {
+  return value === "music" || value === "recordings" ? value : "sounds";
+}
+
+/** @param {TabName} name */
 function showTab(name) {
   activeTab = name;
   for (const tab of document.querySelectorAll("[data-tab]")) {
     tab.setAttribute("aria-selected", String(tab.getAttribute("data-tab") === name));
   }
   byId("tab-sounds").hidden = name !== "sounds";
+  byId("tab-music").hidden = name !== "music";
   byId("tab-recordings").hidden = name !== "recordings";
   try {
     localStorage.setItem("usher-tab", name);
@@ -661,12 +678,13 @@ function showTab(name) {
     /* storage unavailable */
   }
   if (name === "sounds") void loadSounds();
+  else if (name === "music") void loadMusic();
   else void loadRecordings(true);
 }
 
 for (const tab of document.querySelectorAll("[data-tab]")) {
   tab.addEventListener("click", () => {
-    showTab(tab.getAttribute("data-tab") === "recordings" ? "recordings" : "sounds");
+    showTab(tabName(tab.getAttribute("data-tab")));
   });
 }
 
@@ -744,6 +762,19 @@ function renderWallet() {
   byId("allow-remove").replaceChildren(
     ...quotaAllowance(status.remove, ["your own are always free"]),
   );
+  byId("allow-skip").replaceChildren(
+    ...quotaAllowance(status.skip, ["your own songs are always free"]),
+  );
+  const { owned, cap } = status.sounds;
+  byId("allow-sounds").replaceChildren(
+    ...allowanceParts(`${owned} of ${cap}`, [
+      owned >= cap ? "delete one to add another" : `room for ${cap - owned} more`,
+    ]),
+  );
+  byId("sound-room").textContent =
+    owned >= cap
+      ? `You have ${owned} of ${cap} sounds. Delete one of yours to add another.`
+      : `You can add ${plural(cap - owned, "more sound")} at your level.`;
 }
 
 async function loadMe() {
@@ -829,6 +860,7 @@ function soundRow(sound) {
     peaks: null,
     peaksUrl: `/api/sounds/peaks?path=${encodeURIComponent(sound.path)}`,
   });
+  const mine = isOwner || (sound.addedBy !== null && sound.addedBy.userId === myId);
   const main = h(
     "div",
     { class: "row-main" },
@@ -837,6 +869,9 @@ function soundRow(sound) {
       { class: "row-top" },
       h("span", { class: "row-name", title: sound.name }, sound.name),
       h("span", { class: "meta" }, formatSize(sound.sizeBytes)),
+      ...(sound.addedBy === null || sound.addedBy.userId === myId
+        ? []
+        : [h("span", { class: "meta" }, `by ${sound.addedBy.username}`)]),
     ),
     wave,
   );
@@ -857,22 +892,26 @@ function soundRow(sound) {
         refreshMe();
       });
   });
-  if (!isOwner) {
+  if (!mine) {
     row.append(button, main, voice);
     return row;
   }
 
-  const star = starButton(sound.favorite, sound.name, async (favorite) => {
-    await api("/api/sounds/favorite", {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: sound.path, favorite }),
-    });
-    await loadSounds();
-  });
   const edit = iconButton("edit", `Edit ${sound.name}`);
   const remove = iconButton("trash", `Delete ${sound.name}`, "icon danger");
-  row.append(selectBox(`Select ${sound.name}`), button, main, star, voice, edit, remove);
+  if (isOwner) {
+    const star = starButton(sound.favorite, sound.name, async (favorite) => {
+      await api("/api/sounds/favorite", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: sound.path, favorite }),
+      });
+      await loadSounds();
+    });
+    row.append(selectBox(`Select ${sound.name}`), button, main, star, voice, edit, remove);
+  } else {
+    row.append(button, main, voice, edit, remove);
+  }
   edit.addEventListener("click", () => {
     openEditor({
       title: "Edit sound",
@@ -900,15 +939,17 @@ function soundRow(sound) {
   remove.addEventListener("click", () => {
     if (!confirm(`Delete "${sound.name}"? The bot will stop playing it.`)) return;
     stopIfPlaying(soundSrc(sound.path));
-    void api(`/api/sounds?path=${encodeURIComponent(sound.path)}`, { method: "DELETE" }).then(
-      () => {
-        toast(`Deleted ${sound.name}`);
-        void loadSounds();
-      },
-      (/** @type {unknown} */ error) => {
-        toast(errorMessage(error));
-      },
-    );
+    void api(`/api/sounds?path=${encodeURIComponent(sound.path)}`, { method: "DELETE" })
+      .then(
+        () => {
+          toast(`Deleted ${sound.name}`);
+          void loadSounds();
+        },
+        (/** @type {unknown} */ error) => {
+          toast(errorMessage(error));
+        },
+      )
+      .finally(refreshMe);
   });
   return row;
 }
@@ -964,7 +1005,9 @@ async function uploadFile(file) {
 /** @param {FileList | null | undefined} files */
 function uploadAll(files) {
   if (files === null || files === undefined || files.length === 0) return;
-  void Promise.all([...files].map(uploadFile)).then(loadSounds);
+  void Promise.all([...files].map(uploadFile))
+    .then(loadSounds)
+    .finally(refreshMe);
 }
 
 const dropzone = byId("dropzone");
@@ -992,98 +1035,57 @@ soundsPanel.addEventListener("drop", (event) => {
   uploadAll(event.dataTransfer?.files);
 });
 
-/* ---------- Random sounds ---------- */
+/* ---------- Voice settings ---------- */
 
-/** @typedef {{ paused: boolean, minMinutes: number, maxMinutes: number, canPlay: boolean }} SoundboardState */
+/** @typedef {{ canPlay: boolean, recording: boolean, applied?: boolean }} VoiceSettings */
 
-const soundboardToggle = byId("soundboard-toggle");
-const intervalMin = /** @type {HTMLInputElement} */ (byId("interval-min"));
-const intervalMax = /** @type {HTMLInputElement} */ (byId("interval-max"));
-/** @type {SoundboardState | undefined} */
-let soundboardState;
+const recordingToggle = byId("recording-toggle");
+/** @type {VoiceSettings | undefined} */
+let voiceSettings;
 
-/** @param {SoundboardState} state */
-function showSoundboard(state) {
-  soundboardState = state;
-  soundboardToggle.setAttribute("aria-checked", String(!state.paused));
-  soundboardToggle.removeAttribute("disabled");
-  for (const [input, value] of /** @type {const} */ ([
-    [intervalMin, state.minMinutes],
-    [intervalMax, state.maxMinutes],
-  ])) {
-    if (document.activeElement !== input) input.value = String(value);
-  }
+/** @param {VoiceSettings} state */
+function showVoiceSettings(state) {
+  voiceSettings = state;
   document.body.classList.toggle("can-play-voice", state.canPlay);
-  byId("soundboard-status").textContent = state.paused
-    ? "Paused. The bot won't play any until you turn this back on."
-    : `On. The bot plays one every ${state.minMinutes} to ${state.maxMinutes} minutes while someone is in the channel.`;
+  recordingToggle.setAttribute("aria-checked", String(state.recording));
+  recordingToggle.removeAttribute("disabled");
+  byId("recording-status").textContent = state.recording
+    ? "On. Usher saves what people say in voice and transcribes it."
+    : "Off. Usher isn't recording anyone. Existing recordings stay here.";
 }
 
-/** @param {Partial<Omit<SoundboardState, "canPlay">>} changes */
-async function saveSoundboard(changes) {
-  const body = await api("/api/soundboard", {
+async function loadVoiceSettings() {
+  try {
+    showVoiceSettings(/** @type {VoiceSettings} */ (await api("/api/voice")));
+  } catch (error) {
+    byId("recording-status").textContent = `Could not load: ${errorMessage(error)}`;
+  }
+}
+
+recordingToggle.addEventListener("click", () => {
+  if (voiceSettings === undefined) return;
+  recordingToggle.setAttribute("disabled", "");
+  api("/api/voice", {
     method: "PUT",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(changes),
-  });
-  showSoundboard(/** @type {SoundboardState} */ (body));
-}
-
-async function loadSoundboard() {
-  try {
-    showSoundboard(/** @type {SoundboardState} */ (await api("/api/soundboard")));
-  } catch (error) {
-    byId("soundboard-status").textContent = `Could not load: ${errorMessage(error)}`;
-  }
-}
-
-soundboardToggle.addEventListener("click", () => {
-  if (soundboardState === undefined) return;
-  soundboardToggle.setAttribute("disabled", "");
-  saveSoundboard({ paused: !soundboardState.paused })
+    body: JSON.stringify({ recording: !voiceSettings.recording }),
+  })
+    .then((body) => {
+      const state = /** @type {VoiceSettings} */ (body);
+      showVoiceSettings(state);
+      toast(
+        state.applied === true
+          ? `Recording ${state.recording ? "on" : "off"}`
+          : "Saved. The bot isn't reachable right now, so it takes effect when the bot restarts.",
+      );
+    })
     .catch((/** @type {unknown} */ error) => {
       toast(errorMessage(error));
     })
     .finally(() => {
-      soundboardToggle.removeAttribute("disabled");
+      recordingToggle.removeAttribute("disabled");
     });
 });
-
-/** @param {SoundboardState} state */
-function resetInterval(state) {
-  intervalMin.value = String(state.minMinutes);
-  intervalMax.value = String(state.maxMinutes);
-}
-
-function saveInterval() {
-  const state = soundboardState;
-  if (state === undefined) return;
-  const minMinutes = Number(intervalMin.value);
-  const maxMinutes = Number(intervalMax.value);
-  if (minMinutes === state.minMinutes && maxMinutes === state.maxMinutes) return;
-  const valid =
-    Number.isInteger(minMinutes) &&
-    Number.isInteger(maxMinutes) &&
-    minMinutes >= 1 &&
-    minMinutes <= maxMinutes &&
-    maxMinutes <= 1440;
-  if (!valid) {
-    toast("Use whole minutes from 1 to 1440, the first no larger than the second.");
-    resetInterval(state);
-    return;
-  }
-  saveSoundboard({ minMinutes, maxMinutes }).then(
-    () => {
-      toast(`Random sounds every ${minMinutes} to ${maxMinutes} minutes`);
-    },
-    (/** @type {unknown} */ error) => {
-      toast(errorMessage(error));
-      resetInterval(state);
-    },
-  );
-}
-intervalMin.addEventListener("change", saveInterval);
-intervalMax.addEventListener("change", saveInterval);
 
 byId("voice-stop").prepend(icon("stop"));
 byId("voice-stop").addEventListener("click", () => {
@@ -1096,6 +1098,260 @@ byId("voice-stop").addEventListener("click", () => {
     },
   );
 });
+
+/* ---------- Music ---------- */
+
+/**
+ * @typedef {{ id: string, title: string, channel: string | null, durationMs: number }} YoutubeTrack
+ * @typedef {YoutubeTrack & { queueId: number, requestedBy: { id: string, username: string } }} QueuedTrack
+ * @typedef {{ current: (QueuedTrack & { positionMs: number }) | null, paused: boolean,
+ *   queue: QueuedTrack[] }} MusicState
+ */
+
+const musicForm = /** @type {HTMLFormElement} */ (byId("music-form"));
+const musicInput = /** @type {HTMLInputElement} */ (byId("music-input"));
+const musicSubmit = /** @type {HTMLButtonElement} */ (byId("music-submit"));
+const musicResults = byId("music-results");
+/** @type {MusicState | null} */
+let music = null;
+let musicLoadedAt = 0;
+
+/** @param {string} id */
+function youtubeUrl(id) {
+  return `https://www.youtube.com/watch?v=${id}`;
+}
+
+/** @param {string} text */
+function asYoutubeLink(text) {
+  if (/^https?:\/\//i.test(text)) return text;
+  return /^((www|m|music)\.)?(youtube\.com|youtu\.be)\//i.test(text)
+    ? `https://${text}`
+    : undefined;
+}
+
+/** @param {QueuedTrack} track */
+function addedBy(track) {
+  return track.requestedBy.id === myId ? "added by you" : `added by ${track.requestedBy.username}`;
+}
+
+/** @param {string} url */
+async function queueLink(url) {
+  musicSubmit.disabled = true;
+  try {
+    const body = /** @type {{ queued: number, skipped: number, first: QueuedTrack | null }} */ (
+      await postJson("/api/music/queue", { url })
+    );
+    const what =
+      body.queued === 1 && body.first !== null ? body.first.title : plural(body.queued, "song");
+    const skipped = body.skipped > 0 ? ` (${plural(body.skipped, "video")} skipped)` : "";
+    toast(`Queued ${what}${skipped}`);
+    musicInput.value = "";
+    musicResults.hidden = true;
+    musicResults.replaceChildren();
+    await loadMusic();
+  } catch (error) {
+    toast(errorMessage(error));
+  } finally {
+    musicSubmit.disabled = false;
+  }
+}
+
+/** @param {string} query */
+async function searchMusic(query) {
+  musicSubmit.disabled = true;
+  try {
+    const { results } = /** @type {{ results: YoutubeTrack[] }} */ (
+      await api(`/api/music/search?${new URLSearchParams({ q: query }).toString()}`)
+    );
+    musicResults.hidden = false;
+    musicResults.replaceChildren(
+      ...(results.length === 0
+        ? [h("li", { class: "empty" }, "No videos under 15 minutes found.")]
+        : results.map((result) => {
+            const add = h("button", { type: "button", class: "pill" }, icon("add"), "Add");
+            add.addEventListener("click", () => {
+              add.disabled = true;
+              void queueLink(youtubeUrl(result.id)).finally(() => {
+                add.disabled = false;
+              });
+            });
+            return h(
+              "li",
+              { class: "row music-row" },
+              h(
+                "div",
+                { class: "row-main" },
+                h("span", { class: "row-name", title: result.title }, result.title),
+                h(
+                  "span",
+                  { class: "meta" },
+                  [result.channel, formatDuration(result.durationMs)]
+                    .filter((part) => part !== null)
+                    .join(" · "),
+                ),
+              ),
+              add,
+            );
+          })),
+    );
+  } catch (error) {
+    toast(errorMessage(error));
+  } finally {
+    musicSubmit.disabled = false;
+  }
+}
+
+musicForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = musicInput.value.trim();
+  if (text === "") return;
+  const link = asYoutubeLink(text);
+  void (link === undefined ? searchMusic(text) : queueLink(link));
+});
+
+/**
+ * @param {QueuedTrack} track
+ * @param {boolean} playing
+ */
+function skipButton(track, playing) {
+  const mine = track.requestedBy.id === myId;
+  const label = playing ? `Skip ${track.title}` : `Remove ${track.title} from the queue`;
+  const button = iconButton(playing ? "skip" : "trash", label, playing ? "icon" : "icon danger");
+  button.addEventListener("click", () => {
+    const verb = playing ? "Skip" : "Remove";
+    if (!mine && !confirmSpend("skip", `${verb} "${track.title}" (${addedBy(track)})`)) return;
+    button.disabled = true;
+    postJson("/api/music/skip", { queueId: track.queueId })
+      .then(
+        (body) => {
+          toast(`${playing ? "Skipped" : "Removed"} ${track.title}${paidNote(body)}`);
+        },
+        (/** @type {unknown} */ error) => {
+          toast(errorMessage(error));
+        },
+      )
+      .finally(() => {
+        button.disabled = false;
+        refreshMe();
+        void loadMusic();
+      });
+  });
+  return button;
+}
+
+/** @param {QueuedTrack} track */
+function trackMeta(track) {
+  return [track.channel, formatDuration(track.durationMs), addedBy(track)]
+    .filter((part) => part !== null)
+    .join(" · ");
+}
+
+/**
+ * @param {string} route
+ * @param {unknown} body
+ */
+function ownerMusicAction(route, body) {
+  postJson(route, body)
+    .catch((/** @type {unknown} */ error) => {
+      toast(errorMessage(error));
+    })
+    .finally(() => {
+      void loadMusic();
+    });
+}
+
+function drawProgress() {
+  const current = music?.current;
+  if (current === undefined || current === null) return;
+  const elapsed = music?.paused === true ? 0 : Date.now() - musicLoadedAt;
+  const position = Math.min(current.durationMs, current.positionMs + elapsed);
+  byId("now-bar").style.width = `${(position / current.durationMs) * 100}%`;
+  byId("now-label").textContent = `${music?.paused === true ? "Paused" : "Now playing"} · ${clock(
+    position / 1000,
+  )} / ${clock(current.durationMs / 1000)}`;
+}
+
+/** @param {MusicState} state */
+function renderMusic(state) {
+  music = state;
+  musicLoadedAt = Date.now();
+  const { current } = state;
+  byId("now-playing").hidden = current === null;
+  byId("music-idle").hidden = current !== null;
+  if (current !== null) {
+    const title = /** @type {HTMLAnchorElement} */ (byId("now-title"));
+    title.textContent = current.title;
+    title.href = youtubeUrl(current.id);
+    byId("now-meta").textContent = trackMeta(current);
+    const actions = [skipButton(current, true)];
+    if (isOwner) {
+      const pause = iconButton(
+        state.paused ? "play" : "pause",
+        state.paused ? "Resume music" : "Pause music",
+      );
+      pause.addEventListener("click", () => {
+        ownerMusicAction("/api/music/pause", { paused: !state.paused });
+      });
+      actions.unshift(pause);
+    }
+    byId("now-actions").replaceChildren(...actions);
+    drawProgress();
+  }
+  byId("queue-count").textContent = String(state.queue.length);
+  byId("queue-clear").hidden = state.queue.length === 0;
+  byId("music-queue").replaceChildren(
+    ...(state.queue.length === 0
+      ? [h("li", { class: "empty" }, "The queue is empty.")]
+      : state.queue.map((track, index) => {
+          const row = h(
+            "li",
+            { class: "row music-row" },
+            h("span", { class: "queue-index meta" }, String(index + 1)),
+            h(
+              "div",
+              { class: "row-main" },
+              h("span", { class: "row-name", title: track.title }, track.title),
+              h("span", { class: "meta" }, trackMeta(track)),
+            ),
+          );
+          if (isOwner) {
+            const up = iconButton("up", `Move ${track.title} up`);
+            const down = iconButton("down", `Move ${track.title} down`);
+            up.disabled = index === 0;
+            down.disabled = index === state.queue.length - 1;
+            up.addEventListener("click", () => {
+              ownerMusicAction("/api/music/move", { queueId: track.queueId, index: index - 1 });
+            });
+            down.addEventListener("click", () => {
+              ownerMusicAction("/api/music/move", { queueId: track.queueId, index: index + 1 });
+            });
+            row.append(up, down);
+          }
+          row.append(skipButton(track, false));
+          return row;
+        })),
+  );
+}
+
+async function loadMusic() {
+  try {
+    renderMusic(/** @type {MusicState} */ (await api("/api/music")));
+  } catch (error) {
+    byId("now-playing").hidden = true;
+    byId("music-idle").hidden = false;
+    byId("music-idle").textContent = `Could not load the music queue: ${errorMessage(error)}`;
+  }
+}
+
+byId("queue-clear").addEventListener("click", () => {
+  if (!confirm("Clear every song waiting in the queue?")) return;
+  ownerMusicAction("/api/music/clear", {});
+});
+
+window.setInterval(() => {
+  if (activeTab === "music" && !document.hidden) void loadMusic();
+}, 5_000);
+window.setInterval(drawProgress, 1_000);
 
 /* ---------- Recordings ---------- */
 
@@ -1771,6 +2027,7 @@ document.addEventListener("keydown", (event) => {
   const target = /** @type {Element} */ (event.target);
   if (!isOwner || editorDialog.open) return;
   if (target.closest("input, textarea, [contenteditable]") !== null) return;
+  if (activeTab === "music") return;
   const selection = activeTab === "sounds" ? soundSelection : clipSelection;
   if (event.key === "Escape" && selection.size() > 0) {
     selection.clear();
@@ -1797,5 +2054,5 @@ try {
 } catch (error) {
   toast(`Could not load your account: ${errorMessage(error)}`);
 }
-showTab(savedTab === "recordings" ? "recordings" : "sounds");
-void loadSoundboard();
+showTab(tabName(savedTab));
+void loadVoiceSettings();

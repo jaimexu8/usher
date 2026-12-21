@@ -13,6 +13,7 @@
       <span class="brand">usher</span>
       <nav class="tabs" role="tablist">
         <button role="tab" data-tab="sounds" aria-selected="true">Sounds</button>
+        <button role="tab" data-tab="music" aria-selected="false">Music</button>
         <button role="tab" data-tab="recordings" aria-selected="false">Recordings</button>
       </nav>
       <span class="me" id="me"></span>
@@ -40,58 +41,28 @@
             <dt>Delete recordings</dt>
             <dd id="allow-remove"></dd>
           </div>
+          <div>
+            <dt>Skip someone's song</dt>
+            <dd id="allow-skip"></dd>
+          </div>
+          <div>
+            <dt>Your sounds</dt>
+            <dd id="allow-sounds"></dd>
+          </div>
         </dl>
         <p class="wallet-note">
           You earn 1 gold for every 500 XP in the server. Past the free ones, each use costs gold
           and the price doubles with every extra use of the same thing that day. Free uses and
-          prices reset at midnight Eastern.
+          prices reset at midnight Eastern. Music is free to queue, and skipping your own songs is
+          always free. How many sounds you can keep depends on your level.
         </p>
       </section>
 
       <section id="tab-sounds" class="panel" role="tabpanel">
-        <div class="soundboard" data-owner-only>
-          <div class="soundboard-main">
-            <div class="soundboard-text">
-              <strong id="soundboard-label">Random sounds</strong>
-              <span class="meta" id="soundboard-status"></span>
-            </div>
-            <button
-              type="button"
-              class="switch"
-              id="soundboard-toggle"
-              role="switch"
-              aria-checked="false"
-              aria-labelledby="soundboard-label"
-              disabled
-            ></button>
-          </div>
-          <div class="soundboard-controls">
-            <label for="interval-min">Every</label>
-            <input
-              id="interval-min"
-              type="number"
-              min="1"
-              max="1440"
-              step="1"
-              inputmode="numeric"
-            />
-            <label for="interval-max">to</label>
-            <input
-              id="interval-max"
-              type="number"
-              min="1"
-              max="1440"
-              step="1"
-              inputmode="numeric"
-            />
-            <span>minutes</span>
-            <span class="spacer"></span>
-            <button type="button" class="pill voice-only" id="voice-stop">
-              Stop sound in voice
-            </button>
-          </div>
+        <div class="voice-bar" data-owner-only>
+          <button type="button" class="pill voice-only" id="voice-stop">Stop sound in voice</button>
         </div>
-        <label class="dropzone" id="dropzone" data-owner-only>
+        <label class="dropzone" id="dropzone">
           <input
             id="file-input"
             type="file"
@@ -104,8 +75,9 @@
             >or click to choose. mp3, wav, ogg, opus, m4a, aac, flac, webm up to 25 MB. The bot can
             play them right away.</span
           >
+          <span id="sound-room"></span>
         </label>
-        <ul class="uploads" id="uploads" data-owner-only></ul>
+        <ul class="uploads" id="uploads"></ul>
 
         <div id="sound-lists">
           <div class="section-head">
@@ -131,7 +103,62 @@
         </div>
       </section>
 
+      <section id="tab-music" class="panel" role="tabpanel" hidden>
+        <form class="music-add" id="music-form">
+          <input
+            id="music-input"
+            type="text"
+            maxlength="300"
+            autocomplete="off"
+            placeholder="Paste a YouTube link or search"
+            aria-label="YouTube link or search"
+          />
+          <button type="submit" class="primary" id="music-submit">Add</button>
+        </form>
+        <p class="music-note">
+          Free for everyone. Videos up to 15 minutes, and playlists add their first 50. Sounds pause
+          the music while they play.
+        </p>
+        <ul class="rows" id="music-results" hidden></ul>
+
+        <div class="now-playing" id="now-playing" hidden>
+          <div class="now-text">
+            <span class="meta" id="now-label">Now playing</span>
+            <a class="now-title" id="now-title" target="_blank" rel="noreferrer"></a>
+            <span class="meta" id="now-meta"></span>
+          </div>
+          <div class="now-actions" id="now-actions"></div>
+          <div class="now-progress"><div class="now-bar" id="now-bar"></div></div>
+        </div>
+        <p class="empty" id="music-idle">Nothing is playing. Add a song above.</p>
+
+        <div class="section-head">
+          <h2>Up next</h2>
+          <span class="count" id="queue-count"></span>
+          <span class="spacer"></span>
+          <button type="button" class="ghost" id="queue-clear" data-owner-only>Clear queue</button>
+        </div>
+        <ul class="rows" id="music-queue"></ul>
+      </section>
+
       <section id="tab-recordings" class="panel" role="tabpanel" hidden>
+        <div class="soundboard" data-owner-only>
+          <div class="soundboard-main">
+            <div class="soundboard-text">
+              <strong id="recording-label">Record voice chat</strong>
+              <span class="meta" id="recording-status"></span>
+            </div>
+            <button
+              type="button"
+              class="switch"
+              id="recording-toggle"
+              role="switch"
+              aria-checked="false"
+              aria-labelledby="recording-label"
+              disabled
+            ></button>
+          </div>
+        </div>
         <div class="users" id="user-filter"></div>
         <ul class="clips" id="clip-list"></ul>
         <button class="more" id="load-more" type="button" hidden>Load more</button>

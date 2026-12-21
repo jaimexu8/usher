@@ -25,6 +25,7 @@ export interface VoiceRecorderDeps {
   readonly isBot: (userId: string) => boolean;
   readonly username: (userId: string) => string;
   readonly onClip?: (clip: SavedClip) => void;
+  readonly enabled?: boolean;
   readonly now?: () => number;
   readonly silenceMs?: number;
   readonly minSpeechMs?: number;
@@ -69,6 +70,7 @@ export class VoiceRecorder {
     this.#startSession(userId);
   };
   #receiver: ClipReceiver | undefined;
+  #enabled: boolean;
   #stopped = false;
 
   constructor(deps: VoiceRecorderDeps) {
@@ -77,6 +79,7 @@ export class VoiceRecorder {
     this.#isBot = deps.isBot;
     this.#username = deps.username;
     this.#onClip = deps.onClip ?? (() => undefined);
+    this.#enabled = deps.enabled ?? true;
     this.#now = deps.now ?? (() => Date.now());
     this.#silenceMs = deps.silenceMs ?? DEFAULT_SILENCE_MS;
     this.#minSpeechMs = deps.minSpeechMs ?? DEFAULT_MIN_SPEECH_MS;
@@ -87,7 +90,24 @@ export class VoiceRecorder {
     if (this.#stopped || receiver === this.#receiver) return;
     this.#detach();
     this.#receiver = receiver;
-    receiver.speaking.on("start", this.#onSpeakingStart);
+    if (this.#enabled) receiver.speaking.on("start", this.#onSpeakingStart);
+  }
+
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (enabled === this.#enabled) return;
+    this.#enabled = enabled;
+    const receiver = this.#receiver;
+    if (receiver === undefined || this.#stopped) return;
+    if (enabled) {
+      receiver.speaking.on("start", this.#onSpeakingStart);
+    } else {
+      receiver.speaking.off("start", this.#onSpeakingStart);
+      this.#endSessions();
+    }
   }
 
   async stop(): Promise<void> {
@@ -99,6 +119,10 @@ export class VoiceRecorder {
   #detach(): void {
     this.#receiver?.speaking.off("start", this.#onSpeakingStart);
     this.#receiver = undefined;
+    this.#endSessions();
+  }
+
+  #endSessions(): void {
     for (const session of [...this.#sessions.values()]) {
       this.#endSession(session);
       session.stream.destroy();
@@ -106,7 +130,7 @@ export class VoiceRecorder {
   }
 
   #startSession(userId: string): void {
-    if (this.#stopped || this.#receiver === undefined) return;
+    if (this.#stopped || !this.#enabled || this.#receiver === undefined) return;
     if (this.#sessions.has(userId) || this.#isBot(userId)) return;
 
     const stream = this.#receiver.subscribe(userId, {

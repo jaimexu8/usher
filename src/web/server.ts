@@ -7,14 +7,14 @@ import { pipeline } from "node:stream/promises";
 import type { Logger } from "../log.ts";
 import { computePeaks } from "./peaks.ts";
 import { soundBaseName } from "../voice/naming.ts";
+import type { QueuedTrack } from "../voice/music.ts";
 import {
-  MAX_INTERVAL_MINUTES,
-  readSoundboardSettings,
-  saveSoundboardSettings,
-  validInterval,
+  readRecordingEnabled,
+  saveRecordingEnabled,
   type SettingsStore,
-} from "../voice/soundboard.ts";
+} from "../voice/settings.ts";
 import type { VoiceClip, VoiceClipStore } from "../voice/store.ts";
+import { YoutubeError, type Youtube } from "../voice/youtube.ts";
 import { AllowanceError, type Allowance, type Charge } from "./allowance.ts";
 import {
   LoginLimiter,
@@ -185,10 +185,16 @@ const MEMBER_ROUTES: readonly (readonly [string, RegExp])[] = [
   ["GET", /^\/$/],
   ["GET", /^\/api\/me$/],
   ["POST", /^\/api\/logout$/],
-  ["GET", /^\/api\/soundboard$/],
+  ["GET", /^\/api\/voice$/],
   ["POST", /^\/api\/soundboard\/play$/],
   ["GET", /^\/api\/sounds$/],
+  ["PUT", /^\/api\/sounds$/],
+  ["DELETE", /^\/api\/sounds$/],
   ["GET", /^\/api\/sounds\/(?:peaks|audio)$/],
+  ["POST", /^\/api\/sounds\/(?:delete|rename|edit|preview)$/],
+  ["GET", /^\/api\/previews\/[0-9a-f]{24}$/],
+  ["GET", /^\/api\/music(?:\/search)?$/],
+  ["POST", /^\/api\/music\/(?:queue|skip)$/],
   ["GET", /^\/api\/recordings(?:\/users)?$/],
   ["GET", /^\/api\/recordings\/\d{1,15}(?:\/audio|\/peaks)?$/],
   ["POST", /^\/api\/recordings\/\d{1,15}\/sound$/],
@@ -267,6 +273,18 @@ const isClipId = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
 
+function objectBody(body: unknown): Record<string, unknown> {
+  return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+}
+
+function queueIdOf(body: unknown): number {
+  const { queueId } = objectBody(body);
+  if (typeof queueId !== "number" || !Number.isSafeInteger(queueId) || queueId <= 0) {
+    throw new HttpError(400, "expected a queueId");
+  }
+  return queueId;
+}
+
 function intParam(value: string | null, min: number, max: number): number | undefined {
   if (value === null || value === "") return undefined;
   if (!/^\d+$/.test(value)) throw new HttpError(400, "invalid number");
@@ -285,6 +303,7 @@ export interface WebServerDeps {
   readonly settings: SettingsStore;
   readonly editor: AudioEditor;
   readonly voiceControl?: VoiceControl | undefined;
+  readonly youtube: Pick<Youtube, "search" | "resolve">;
   readonly recordingsDir: string;
   readonly timeZone: string;
   readonly log: Logger;
@@ -350,6 +369,53 @@ export function createWebServer(deps: WebServerDeps): Server {
 
   const spent = (charge: Charge | undefined): string =>
     charge === undefined || charge.cost === 0 ? "" : ` for ${charge.cost} gold`;
+
+  const soundRoom = (userId: string): void => {
+    const { owned, cap } = deps.allowance.status(userId, now()).sounds;
+    if (owned >= cap) {
+      throw new HttpError(
+        403,
+        `you have ${owned} of ${cap} sounds at your level, delete one to add another`,
+      );
+    }
+  };
+
+  const claimSound = async (path: string, viewer: SessionUser, owner: boolean): Promise<void> => {
+    if (!owner) {
+      try {
+        soundRoom(viewer.id);
+      } catch (error) {
+        await sounds.remove(path).catch(() => undefined);
+        throw error;
+      }
+    }
+    clips.setSoundOwner(path, { userId: viewer.id, username: viewer.username });
+  };
+
+  const mayChangeSound = (viewer: SessionUser, owner: boolean, path: string): void => {
+    if (owner || clips.soundOwner(path)?.userId === viewer.id) return;
+    throw new HttpError(403, "you can only change sounds you added");
+  };
+
+  const lookups = new Set<string>();
+  const oneLookupAtATime = async <T>(userId: string, run: () => Promise<T>): Promise<T> => {
+    if (lookups.has(userId)) {
+      throw new HttpError(429, "wait for your last YouTube lookup to finish");
+    }
+    lookups.add(userId);
+    try {
+      return await run();
+    } finally {
+      lookups.delete(userId);
+    }
+  };
+
+  const control = (): VoiceControl => {
+    if (deps.voiceControl === undefined) {
+      throw new HttpError(503, "playing from the site is not set up");
+    }
+    return deps.voiceControl;
+  };
 
   const clipOr404 = (rawId: string): VoiceClip => {
     const clip = clips.get(Number(rawId));
@@ -447,53 +513,37 @@ export function createWebServer(deps: WebServerDeps): Server {
       return;
     }
 
-    if (path === "/api/soundboard") {
+    if (path === "/api/voice") {
+      const canPlay = deps.voiceControl !== undefined;
       if (method === "GET") {
-        sendJson(res, 200, {
-          ...readSoundboardSettings(deps.settings),
-          canPlay: deps.voiceControl !== undefined,
-        });
+        sendJson(res, 200, { canPlay, recording: readRecordingEnabled(deps.settings) });
         return;
       }
       if (method === "PUT") {
-        const body = await readJson(req);
-        const current = readSoundboardSettings(deps.settings);
-        const changes =
-          typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
-        const paused = changes.paused ?? current.paused;
-        const minMinutes = changes.minMinutes ?? current.minMinutes;
-        const maxMinutes = changes.maxMinutes ?? current.maxMinutes;
-        if (typeof paused !== "boolean") throw new HttpError(400, "paused must be true or false");
-        if (
-          typeof minMinutes !== "number" ||
-          typeof maxMinutes !== "number" ||
-          !validInterval(minMinutes, maxMinutes)
-        ) {
-          throw new HttpError(
-            400,
-            `use whole minutes from 1 to ${MAX_INTERVAL_MINUTES}, the first no larger than the second`,
-          );
+        const { recording } = objectBody(await readJson(req));
+        if (typeof recording !== "boolean") {
+          throw new HttpError(400, "recording must be true or false");
         }
-        const next = { paused, minMinutes, maxMinutes };
-        saveSoundboardSettings(deps.settings, next);
-        log.info(
-          `random sounds ${paused ? "paused" : "on"}, every ${minMinutes}-${maxMinutes} minutes`,
-        );
-        if (minMinutes !== current.minMinutes || maxMinutes !== current.maxMinutes) {
-          void deps.voiceControl?.reschedule().catch((error: unknown) => {
-            log.warn(`could not reschedule random sounds now: ${(error as Error).message}`);
-          });
-        }
-        sendJson(res, 200, { ...next, canPlay: deps.voiceControl !== undefined });
+        saveRecordingEnabled(deps.settings, recording);
+        log.info(`voice recording turned ${recording ? "on" : "off"}`);
+        const applied =
+          deps.voiceControl === undefined
+            ? false
+            : await deps.voiceControl.applySettings().then(
+                () => true,
+                (error: unknown) => {
+                  log.warn(`could not tell the bot about recording: ${(error as Error).message}`);
+                  return false;
+                },
+              );
+        sendJson(res, 200, { canPlay, recording, applied });
         return;
       }
     }
 
     if (method === "POST" && (path === "/api/soundboard/play" || path === "/api/soundboard/stop")) {
-      const control = deps.voiceControl;
-      if (control === undefined) throw new HttpError(503, "playing from the site is not set up");
       if (path === "/api/soundboard/stop") {
-        await control.stop();
+        await control().stop();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -504,7 +554,7 @@ export function createWebServer(deps: WebServerDeps): Server {
       const info = await stat(sounds.file(target)).catch(() => undefined);
       if (info?.isFile() !== true) throw new HttpError(404, "sound not found");
       const charge = owner ? undefined : deps.allowance.charge(viewer.id, "play", target, now());
-      await charged(charge, () => control.play(target, owner));
+      await charged(charge, () => control().play(target, owner));
       log.info(`${viewer.username} played ${target} in voice${spent(charge)}`);
       sendJson(res, 200, { ok: true, cost: charge?.cost ?? 0 });
       return;
@@ -519,15 +569,18 @@ export function createWebServer(deps: WebServerDeps): Server {
     }
 
     if (method === "POST" && path === "/api/sounds/preview") {
-      const file = sounds.file(url.searchParams.get("path") ?? "");
+      const target = url.searchParams.get("path") ?? "";
+      mayChangeSound(viewer, owner, target);
+      const file = sounds.file(target);
       await sendPreview(res, file, (await readEdit(req, file)).spec);
       return;
     }
 
     if (method === "POST" && path === "/api/sounds/edit") {
       const target = url.searchParams.get("path") ?? "";
+      mayChangeSound(viewer, owner, target);
       await applyEdit(req, sounds.file(target));
-      log.info(`edited sound ${target}`);
+      log.info(`${viewer.username} edited sound ${target}`);
       sendJson(res, 200, { path: target });
       return;
     }
@@ -537,10 +590,11 @@ export function createWebServer(deps: WebServerDeps): Server {
       const { path: from, name } =
         typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
       if (!isText(from) || !isText(name)) throw new HttpError(400, "expected path and name");
+      mayChangeSound(viewer, owner, from);
       const renamed = await sounds.rename(from, name);
       if (renamed !== from) {
         clips.renameSound(from, renamed);
-        log.info(`renamed sound ${from} to ${renamed}`);
+        log.info(`${viewer.username} renamed sound ${from} to ${renamed}`);
       }
       sendJson(res, 200, { path: renamed });
       return;
@@ -563,9 +617,11 @@ export function createWebServer(deps: WebServerDeps): Server {
     if (path === "/api/sounds") {
       if (method === "GET") {
         const favorites = clips.soundFavorites();
+        const owners = clips.soundOwners();
         const listed = (await sounds.list()).map((sound) => ({
           ...sound,
           favorite: favorites.has(sound.path),
+          addedBy: owners.get(sound.path) ?? null,
         }));
         listed.sort((a, b) => Number(b.favorite) - Number(a.favorite));
         sendJson(res, 200, { sounds: listed });
@@ -575,15 +631,18 @@ export function createWebServer(deps: WebServerDeps): Server {
         const name = url.searchParams.get("name") ?? "";
         const length = Number(req.headers["content-length"] ?? "0");
         if (length > MAX_UPLOAD_BYTES) throw new HttpError(413, "file is too large");
+        if (!owner) soundRoom(viewer.id);
         const saved = await sounds.upload(name, req, MAX_UPLOAD_BYTES);
-        log.info(`uploaded sound ${saved}`);
+        await claimSound(saved, viewer, owner);
+        log.info(`${viewer.username} uploaded sound ${saved}`);
         sendJson(res, 201, { path: saved });
         return;
       }
       if (method === "DELETE") {
         const target = url.searchParams.get("path") ?? "";
+        mayChangeSound(viewer, owner, target);
         await deleteSound(target);
-        log.info(`deleted sound ${target}`);
+        log.info(`${viewer.username} deleted sound ${target}`);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -591,6 +650,7 @@ export function createWebServer(deps: WebServerDeps): Server {
 
     if (method === "POST" && path === "/api/sounds/delete") {
       const paths = await readList(req, "paths", isText);
+      for (const target of paths) mayChangeSound(viewer, owner, target);
       let deleted = 0;
       for (const target of paths) {
         try {
@@ -600,7 +660,7 @@ export function createWebServer(deps: WebServerDeps): Server {
           if (!(error instanceof SoundError && error.status === 404)) throw error;
         }
       }
-      log.info(`deleted ${deleted} sounds`);
+      log.info(`${viewer.username} deleted ${deleted} sounds`);
       sendJson(res, 200, { deleted });
       return;
     }
@@ -612,6 +672,76 @@ export function createWebServer(deps: WebServerDeps): Server {
 
     if (read && path === "/api/sounds/audio") {
       await sendAudio(req, res, sounds.file(url.searchParams.get("path") ?? ""));
+      return;
+    }
+
+    if (method === "GET" && path === "/api/music") {
+      sendJson(res, 200, await control().music());
+      return;
+    }
+
+    if (method === "GET" && path === "/api/music/search") {
+      const query = url.searchParams.get("q") ?? "";
+      const results = await oneLookupAtATime(viewer.id, () => deps.youtube.search(query));
+      sendJson(res, 200, { results });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/queue") {
+      const { url: link } = objectBody(await readJson(req));
+      if (!isText(link)) throw new HttpError(400, "expected a YouTube link");
+      const bot = control();
+      const lookup = await oneLookupAtATime(viewer.id, () => deps.youtube.resolve(link));
+      const queued = await bot.queueMusic(lookup.tracks, {
+        id: viewer.id,
+        username: viewer.username,
+      });
+      const skipped = lookup.skipped + lookup.tracks.length - queued.length;
+      log.info(`${viewer.username} queued ${queued.length} track(s) from ${link}`);
+      sendJson(res, 200, { queued: queued.length, skipped, first: queued[0] ?? null });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/skip") {
+      const queueId = queueIdOf(await readJson(req));
+      const bot = control();
+      const state = await bot.music();
+      const track: QueuedTrack | undefined =
+        state.current?.queueId === queueId
+          ? state.current
+          : state.queue.find((queued) => queued.queueId === queueId);
+      if (track === undefined) throw new HttpError(404, "that track is no longer queued");
+      const charge =
+        owner || track.requestedBy.id === viewer.id
+          ? undefined
+          : deps.allowance.charge(viewer.id, "skip", track.id, now());
+      await charged(charge, () => bot.removeMusic(queueId));
+      log.info(
+        `${viewer.username} skipped ${track.title} (${track.id}) queued by ${track.requestedBy.username}${spent(charge)}`,
+      );
+      sendJson(res, 200, { ok: true, cost: charge?.cost ?? 0 });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/pause") {
+      const { paused } = objectBody(await readJson(req));
+      if (typeof paused !== "boolean") throw new HttpError(400, "paused must be true or false");
+      sendJson(res, 200, await control().pauseMusic(paused));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/clear") {
+      sendJson(res, 200, { cleared: await control().clearMusic() });
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/move") {
+      const body = await readJson(req);
+      const { index } = objectBody(body);
+      if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
+        throw new HttpError(400, "expected an index");
+      }
+      sendJson(res, 200, await control().moveMusic(queueIdOf(body), index));
       return;
     }
 
@@ -680,17 +810,20 @@ export function createWebServer(deps: WebServerDeps): Server {
         }
         const source = resolveInside(deps.recordingsDir, clip.path);
         const name = soundBaseName(clip.username, clip.startedAtMs, clip.transcript, deps.timeZone);
+        if (!owner) soundRoom(viewer.id);
         const charge = owner
           ? undefined
           : deps.allowance.charge(viewer.id, "add", String(clip.id), now());
-        const saved = await charged(charge, () =>
-          sounds.addCopy(source, name).catch((error: unknown) => {
+        const saved = await charged(charge, async () => {
+          const copy = await sounds.addCopy(source, name).catch((error: unknown) => {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
               throw new HttpError(404, "recording file is missing");
             }
             throw error;
-          }),
-        );
+          });
+          await claimSound(copy, viewer, owner);
+          return copy;
+        });
         clips.setSoundFile(clip.id, saved);
         log.info(
           `${viewer.username} added recording ${clip.id} to sounds as ${saved}${spent(charge)}`,
@@ -756,6 +889,7 @@ export function createWebServer(deps: WebServerDeps): Server {
         error instanceof HttpError ||
         error instanceof SoundError ||
         error instanceof VoiceControlError ||
+        error instanceof YoutubeError ||
         error instanceof AllowanceError
           ? error.status
           : 500;

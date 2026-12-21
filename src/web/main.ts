@@ -5,6 +5,7 @@ import { ConfigError } from "../config.ts";
 import { LEVELING_CONFIG } from "../leveling/config.ts";
 import { createLogger } from "../log.ts";
 import { Store } from "../store.ts";
+import { Youtube } from "../voice/youtube.ts";
 import { Allowance } from "./allowance.ts";
 import { loadWebConfig, type WebConfig } from "./config.ts";
 import { DiscordOAuth } from "./discord-oauth.ts";
@@ -25,6 +26,7 @@ try {
 }
 
 const store = new Store(join(config.dataDir, "usher.db"));
+const clips = store.voice();
 const previewDir = join(tmpdir(), "usher-previews");
 await rm(previewDir, { recursive: true, force: true });
 const server = createWebServer({
@@ -39,11 +41,12 @@ const server = createWebServer({
   allowance: new Allowance({
     leveling: store.leveling(),
     ledger: store.usage(),
+    soundsOwnedBy: (userId) => clips.soundsOwnedBy(userId),
     guildId: LEVELING_CONFIG.guildId,
     ownerId: config.ownerId,
     timeZone: config.timeZone,
   }),
-  clips: store.voice(),
+  clips,
   sounds: new SoundLibrary({ dir: config.soundsDir }),
   settings: store,
   editor: new AudioEditor({ previewDir }),
@@ -51,6 +54,7 @@ const server = createWebServer({
     config.voiceControl === undefined
       ? undefined
       : new VoiceControlClient(config.voiceControl.url, config.voiceControl.token),
+  youtube: new Youtube({ log: log.child("youtube") }),
   recordingsDir: config.recordingsDir,
   timeZone: config.timeZone,
   log,

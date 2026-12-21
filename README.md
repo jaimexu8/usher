@@ -69,11 +69,13 @@ npm run leveling:backfill -- --analyze --curve 0.5,20,100
 npm run leveling:backfill -- --apply
 ```
 
-### Voice Channel Sounds & Recording
+### Voice Channel Soundboard, Music & Recording
 
 The bot is in voice whenever anyone is (`src/leveling/voice-anchor.ts`), always in the voice channel with the most non-bot members, not counting the server AFK channel or channels it cannot join. On a tie it stays where it is. It joins as soon as someone enters a voice channel and leaves as soon as the last person leaves. It undoes any server mute or server deafen on itself as soon as it happens, and, while there:
 
-- **Random sounds**: every 5 to 15 minutes (adjustable) it plays a random file from `sounds/` or any folder under it (`.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.flac`, `.webm`), never the same file twice in a row. It skips a turn when no non-bot member is in the channel or when random sounds are paused from the web UI. The directory is re-read each time, so files can be added or removed without a restart. Playback is loudness-normalized with ffmpeg (installed in the Docker image; install it yourself to run locally). Files in `sounds/` are gitignored.
+- **Soundboard**: plays a file from `sounds/` or any folder under it (`.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.flac`, `.webm`) when someone presses **Play in voice** on the site. Nothing plays on its own. Playback is loudness-normalized with ffmpeg (installed in the Docker image; install it yourself to run locally). Files in `sounds/` are gitignored.
+- **Music**: plays a queue of YouTube videos added from the site's Music tab. `yt-dlp` (pinned in the Dockerfile, using Node as its JavaScript runtime) streams the audio into the same ffmpeg pipeline. Sounds and music use separate audio players (`src/voice/output.ts`): a sound takes the voice connection while it plays, which pauses the music, and the music resumes where it left off when the sound ends. If the bot leaves voice mid-song, the song starts over the next time it joins. The queue lives in the bot's memory (`src/voice/music.ts`), so a restart clears it.
+- **Recording** (off by default): only the owner can turn it on or off, from the Recordings tab. The setting is stored in SQLite (`recording:enabled` in `kv`) and applied by the bot right away. While it's off, nothing is captured. Existing recordings stay on the site and on disk.
 - **Voice clips**: Discord delivers each member's audio as a separate stream, so every member gets their own clips with no one else mixed in. A clip starts when a member speaks and ends after 1 second of silence (long speech is split every 5 minutes). Clips with under 0.5 seconds of speech are dropped, and bots are ignored. New clips are Ogg Opus files in `data/incoming/`, queued in SQLite (`voice_queue`).
 - **Transcripts**: each queued clip is sent to the `whisper` service (whisper.cpp `large-v3-turbo` on the discrete GPU through Vulkan, with Silero voice activity detection). Clips with no speech are deleted. The rest are trimmed to the speech whisper found (keeping 0.4s before and 0.6s after, so fan noise before someone talks is cut), moved to `data/recordings/<username>-<user id>/<UTC timestamp>.ogg`, and only then listed in `voice_clips` and on the site. The queue survives restarts, so nothing is lost while whisper is down.
 
@@ -81,7 +83,9 @@ The bot is in voice whenever anyone is (`src/leveling/voice-anchor.ts`), always 
 
 The `web` service (`src/web/`) is a small site reachable from anywhere through the GCP relay. Everyone signs in with Discord. The owner (`WEB_OWNER_ID`) can do everything below; other members get a limited view (see [Members, gold, and limits](#members-gold-and-limits)):
 
-- **Sounds**: drag and drop audio files (up to 25 MB, checked with ffprobe) into `sounds/`. The bot picks them up on its next random play. Play, rename, edit, or delete any sound, including those in `sounds/recorded/`. The random sounds card pauses or resumes them and sets how often they play (every N to M minutes, 1 to 1440). Settings live in SQLite; the bot reads them before each play, and the site tells the bot to reschedule right away when the interval changes. **Play in voice** on any sound plays it in the channel immediately (even while random sounds are paused), and **Stop sound in voice** cuts it off. Both go through the bot's control API (`src/voice/control-http.ts`, port 1791 on the compose network only, Bearer `VOICE_CONTROL_TOKEN`).
+- **Sounds**: drag and drop audio files (up to 25 MB, checked with ffprobe) into `sounds/`. Play, rename, edit, or delete any sound, including those in `sounds/recorded/`. Each sound remembers who added it (`sound_owners`, follows renames). **Play in voice** on any sound plays it in the channel immediately, and **Stop sound in voice** cuts it off. Both go through the bot's control API (`src/voice/control-http.ts`, port 1791 on the compose network only, Bearer `VOICE_CONTROL_TOKEN`).
+- **Music**: paste a YouTube video or playlist link (playlists add their first 50 videos), or type a search and pick from the top 5 results. Live streams and videos over 15 minutes are skipped, and the queue holds up to 200 songs. Lookups run `yt-dlp` in the web container, one at a time per person. The tab shows what's playing, who added it, and what's next. The owner can also pause, reorder, and clear the queue.
+- **Recording toggle**: the owner's switch at the top of the Recordings tab turns voice recording on or off. If the bot can't be reached, the setting is still saved and takes effect when the bot restarts.
 - **Recordings**: every clip with the member's avatar, username, time, duration, and transcript. Filter by member, play, edit, delete (removes the file), or **Add to sounds**, which copies the clip to `sounds/recorded/` as `username - dd-mm-yy HH.MM - <short transcript...>.ogg` (times in America/New_York; `/` and `:` are not allowed in file names, so the date uses `-` and the time uses `.`).
 - **Favorites**: the star on any sound or recording pins it to the top of its list. Sound favorites are stored by path in `sound_favorites` and follow renames; recording favorites are a column on `voice_clips`.
 - **Editing**: the editor trims a clip or sound in place (drag the handles on the waveform, or type start and end times; Enter saves). Background noise removal uses DeepFilterNet 3 (`deep-filter`, a neural speech enhancer built into the image): Reduce caps suppression at 18 dB so voices stay natural, Strong removes as much as it can and adds a post-filter. It separates speech from fans, keyboards, and hiss well, but it keeps other people's voices, and a loud electrical hum can garble Strong. Files longer than 15 minutes can't be denoised. A speech clarity chain (high-pass, presence EQ, compression) is also available. Preview renders the result to `/tmp` so you can hear it before saving; saving re-encodes the file in its own format.
@@ -90,17 +94,20 @@ Sign-in is Discord OAuth (`identify` and `guilds.members.read` scopes): only mem
 
 #### Members, gold, and limits
 
-Members other than the owner can listen to everything on the site and do three things in voice: **play** a sound, **add** a recording to sounds, and **delete** a recording that is not already in sounds. They can't upload, rename, edit, favorite, delete sounds, change random sound settings, or stop a sound, and their plays never cut off a sound that is already playing (the request is refused and not charged).
+Members other than the owner can listen to everything on the site, **play** a sound in voice, **add** a recording to sounds, **delete** a recording that is not already in sounds, **upload** sounds, **queue music** (free), and **skip** songs. They can rename, edit, and delete only sounds they added; existing sounds with no recorded owner belong to the owner. They can't favorite sounds, stop a sound, pause, reorder, or clear the music queue, or change the recording toggle, and their plays never cut off a sound that is already playing (the request is refused and not charged).
+
+How many sounds a member can keep scales with level: `max(1, round(10 * scale))`, so 10 at the top level and at least 1. Uploads and recordings added to sounds both count, deleting one frees a slot, and gold can't raise the cap. Skipping or removing your own song is always free.
 
 Free uses scale with level against the highest level in the server, not counting the owner (`scale = level / topLevel`, so level 0 gets nothing):
 
-| Action             | Free at the top level | Free at half the top level | Free at level 0 | Price past the free ones (doubles each paid use that day) |
-| ------------------ | --------------------- | -------------------------- | --------------- | --------------------------------------------------------- |
-| Play in voice      | 1 every 30 minutes    | 1 every 60 minutes         | none            | 1, 2, 4, 8, ... gold                                      |
-| Add a recording    | 3 a day               | 2 a day                    | none            | 10, 20, 40, ... gold                                      |
-| Delete a recording | 2 a day               | 1 a day                    | none            | 5, 10, 20, ... gold                                       |
+| Action              | Free at the top level | Free at half the top level | Free at level 0 | Price past the free ones (doubles each paid use that day) |
+| ------------------- | --------------------- | -------------------------- | --------------- | --------------------------------------------------------- |
+| Play in voice       | 1 every 30 minutes    | 1 every 60 minutes         | none            | 1, 2, 4, 8, ... gold                                      |
+| Add a recording     | 3 a day               | 2 a day                    | none            | 10, 20, 40, ... gold                                      |
+| Delete a recording  | 2 a day               | 1 a day                    | none            | 5, 10, 20, ... gold                                       |
+| Skip someone's song | 3 a day               | 2 a day                    | none            | 5, 10, 20, ... gold                                       |
 
-Free plays are a rate (the wait is `30 minutes / scale` after the last free one); free adds and deletes are `round(3 * scale)` and `round(2 * scale)` a day. Deleting your own recordings is always free. Gold is `floor(total XP / 500)` minus gold spent, so existing XP counts and new XP keeps earning. Days and prices reset at midnight `America/New_York`. Every use is recorded in SQLite (`web_usage`); failed actions are refunded. Policy constants live in `src/web/allowance.ts`.
+Free plays are a rate (the wait is `30 minutes / scale` after the last free one); free adds, deletes, and skips are `round(3 * scale)`, `round(2 * scale)`, and `round(3 * scale)` a day. Removing someone else's song from the queue counts as a skip. Deleting your own recordings is always free. Gold is `floor(total XP / 500)` minus gold spent, so existing XP counts and new XP keeps earning. Days and prices reset at midnight `America/New_York`. Every use is recorded in SQLite (`web_usage`); failed actions are refunded. Policy constants live in `src/web/allowance.ts`.
 
 Request path: browser → Caddy on the GCP relay (TLS for `usher.jaimexu.dev`, in `~/omnigent/deploy/docker/Caddyfile` on the VM) → frps vhost port 8080 → `usher-frpc` (`deploy/frpc.toml`) → `web:8080`. DNS is a Porkbun A record `usher.jaimexu.dev → 35.208.35.157`.
 
@@ -241,8 +248,14 @@ src/
     titles.json         Repo-tracked default milestone titles (every 10 levels)
     voice-anchor.ts     Voice presence in the busiest channel, leaves when empty, immediate rejoin on disconnect or move, undoes server mute/deafen
   voice/
-    soundboard.ts       Random sound playback from sounds/ every 5-15 minutes via ffmpeg
-    recorder.ts         Per-member voice clips split on silence
+    soundboard.ts       On-demand sound playback from sounds/
+    output.ts           Routes the voice connection between the sound and music players
+    music.ts            In-memory YouTube music queue
+    youtube.ts          yt-dlp link parsing, search, playlist lookup, and audio streaming
+    ffmpeg.ts           Loudness-normalized Ogg Opus encoding for voice playback
+    settings.ts         Recording on/off setting in the key-value store
+    control-http.ts     Bot API the site uses for sounds, music, and the recording toggle
+    recorder.ts         Per-member voice clips split on silence (when recording is on)
     ogg-opus.ts         Ogg Opus muxer for received Opus packets
     store.ts            SQLite index of clips, transcripts, and members
     transcriber.ts      Queue worker that sends clips to the whisper.cpp server
@@ -253,7 +266,7 @@ src/
     auth.ts             Signed session cookie, OAuth state cookie, sign-in rate limit
     discord-oauth.ts    Discord OAuth code exchange and guild membership check
     allowance.ts        Member gold, free allowances by level, and doubling prices
-    usage-ledger.ts     SQLite log of member plays, adds, and deletes
+    usage-ledger.ts     SQLite log of member plays, adds, deletes, and skips
     sounds.ts           sounds/ listing, uploads, copies, and deletes
     config.ts           Web environment variables
     public/             Static UI (HTML, CSS, JSDoc-typed JS checked by tsc)

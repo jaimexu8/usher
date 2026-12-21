@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export type MemberAction = "play" | "add" | "remove";
+export type MemberAction = "play" | "add" | "remove" | "skip";
 
 const USAGE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS web_usage (

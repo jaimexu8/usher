@@ -11,6 +11,7 @@ import {
   type GuildMember,
   type PresenceStatusData,
 } from "discord.js";
+import { StreamType, createAudioResource } from "@discordjs/voice";
 import { startAlertHttp } from "./alert-http.ts";
 import { Coalescer } from "./coalescer.ts";
 import type { Config } from "./config.ts";
@@ -33,7 +34,12 @@ import { Store } from "./store.ts";
 import { VoiceRecorder } from "./voice/recorder.ts";
 import { Transcriber } from "./voice/transcriber.ts";
 import { startVoiceControl } from "./voice/control-http.ts";
-import { Soundboard, readSoundboardSettings } from "./voice/soundboard.ts";
+import { oggOpusStream } from "./voice/ffmpeg.ts";
+import { MusicPlayer } from "./voice/music.ts";
+import { VoiceOutput } from "./voice/output.ts";
+import { readRecordingEnabled } from "./voice/settings.ts";
+import { Soundboard } from "./voice/soundboard.ts";
+import { streamYoutubeAudio } from "./voice/youtube.ts";
 
 const TOUCH_INTERVAL_MS = 60_000;
 
@@ -70,6 +76,7 @@ export class Bot {
   readonly #memberships = new Map<string, Membership>();
   #leveling: LevelingService | undefined;
   #soundboard: Soundboard | undefined;
+  #music: MusicPlayer | undefined;
   #recorder: VoiceRecorder | undefined;
   #transcriber: Transcriber | undefined;
   #presence: Coalescer<Presence> | undefined;
@@ -245,6 +252,7 @@ export class Bot {
     this.#shuttingDown = true;
     clearInterval(this.#touchTimer);
     this.#touchTimer = undefined;
+    this.#music?.stop();
     this.#soundboard?.stop();
     await this.#recorder?.stop();
     await this.#transcriber?.stop();
@@ -364,13 +372,21 @@ export class Bot {
         return;
       }
     }
-    const voiceGuild = guild;
-    const soundboard = new Soundboard({
-      dir: this.#config.soundsDir,
-      log: this.#log.child("sounds"),
-      hasListeners: () =>
-        voiceGuild.members.me?.voice.channel?.members.some((m) => !m.user.bot) === true,
-      settings: () => readSoundboardSettings(this.#store),
+    const output = new VoiceOutput();
+    const soundboard = new Soundboard({ output, log: this.#log.child("sounds") });
+    const musicLog = this.#log.child("music");
+    const music = new MusicPlayer({
+      player: output.music,
+      createResource: (track) =>
+        createAudioResource(
+          oggOpusStream(streamYoutubeAudio(track.id, musicLog), track.id, musicLog),
+          {
+            inputType: StreamType.OggOpus,
+            metadata: track,
+          },
+        ),
+      isConnected: () => output.connected(),
+      log: musicLog,
     });
     const clips = this.#store.voice();
     const transcriber =
@@ -385,6 +401,7 @@ export class Bot {
           });
     const recorder = new VoiceRecorder({
       dir: this.#config.incomingDir,
+      enabled: readRecordingEnabled(this.#store),
       log: this.#log.child("recorder"),
       isBot: (userId) => client.users.cache.get(userId)?.bot ?? false,
       username: (userId) => client.users.cache.get(userId)?.username ?? "unknown",
@@ -403,6 +420,7 @@ export class Bot {
     });
     this.#transcriber = transcriber;
     this.#soundboard = soundboard;
+    this.#music = music;
     this.#recorder = recorder;
     const service = new LevelingService({
       client,
@@ -411,19 +429,27 @@ export class Bot {
       config: LEVELING_CONFIG,
       log: this.#log.child(`leveling:${guild.id}`),
       onVoiceConnection: (connection) => {
-        soundboard.attach(connection);
+        output.attach(connection);
+        music.wake();
         recorder.attach(connection.receiver);
       },
     });
     await service.start();
     this.#leveling = service;
-    soundboard.start();
+    this.#log.info(`voice recording is ${recorder.enabled ? "on" : "off"}`);
     transcriber?.start();
     if (this.#config.voiceControl !== undefined) {
       this.#voiceControl = await startVoiceControl({
         ...this.#config.voiceControl,
         soundsDir: this.#config.soundsDir,
         soundboard,
+        music,
+        applySettings: () => {
+          const enabled = readRecordingEnabled(this.#store);
+          if (enabled === recorder.enabled) return;
+          recorder.setEnabled(enabled);
+          this.#log.info(`voice recording turned ${enabled ? "on" : "off"}`);
+        },
         log: this.#log.child("voice-control"),
       });
     }

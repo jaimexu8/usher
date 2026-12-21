@@ -17,7 +17,9 @@ import { createWebServer, parseRange } from "../src/web/server.ts";
 import { SoundLibrary, cleanFileName, resolveInside } from "../src/web/sounds.ts";
 import { cleanTranscript, soundBaseName, transcriptPreview } from "../src/voice/naming.ts";
 import { OPUS_SILENCE_FRAME, OggOpusWriter, readOggOpus } from "../src/voice/ogg-opus.ts";
-import { SOUNDBOARD_KEYS } from "../src/voice/soundboard.ts";
+import type { QueuedTrack } from "../src/voice/music.ts";
+import { RECORDING_KEY } from "../src/voice/settings.ts";
+import { YoutubeError, type Lookup, type YoutubeTrack } from "../src/voice/youtube.ts";
 import {
   VoiceControlClient,
   VoiceControlError,
@@ -224,7 +226,8 @@ describe("audio edits", () => {
 
 describe("voice control client", () => {
   it("sends the token and turns bot replies and outages into status errors", async () => {
-    const seen: { url: string; auth: string | null; body: unknown }[] = [];
+    const seen: { url: string; method: string | undefined; auth: string | null; body: unknown }[] =
+      [];
     let reply: () => Promise<Response> = () => Promise.resolve(Response.json({ ok: true }));
     const client = new VoiceControlClient(
       "http://usher:1791",
@@ -233,6 +236,7 @@ describe("voice control client", () => {
         const headers = new Headers(init?.headers);
         seen.push({
           url: input instanceof Request ? input.url : input.toString(),
+          method: init?.method,
           auth: headers.get("authorization"),
           body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
         });
@@ -242,8 +246,17 @@ describe("voice control client", () => {
     await client.play("a b.mp3", false);
     assert.deepEqual(seen[0], {
       url: "http://usher:1791/play",
+      method: "POST",
       auth: "Bearer secret-token-0123456",
       body: { path: "a b.mp3", interrupt: false },
+    });
+    reply = () => Promise.resolve(Response.json({ current: null, paused: false, queue: [] }));
+    assert.deepEqual(await client.music(), { current: null, paused: false, queue: [] });
+    assert.deepEqual(seen[1], {
+      url: "http://usher:1791/music",
+      method: "GET",
+      auth: "Bearer secret-token-0123456",
+      body: undefined,
     });
     const failure = async (status: number, message: RegExp) => {
       await assert.rejects(client.stop(), (error: unknown) => {
@@ -494,9 +507,71 @@ describe("web server", () => {
       controlCalls.push("stop");
       return Promise.resolve();
     },
-    reschedule: () => {
-      controlCalls.push("reschedule");
-      return Promise.resolve();
+    applySettings: () => {
+      controlCalls.push("settings");
+      return botConnected
+        ? Promise.resolve()
+        : Promise.reject(new VoiceControlError(503, "the bot is not reachable"));
+    },
+    music: () => Promise.resolve(musicState()),
+    queueMusic: (tracks, requestedBy) => {
+      const added = tracks.map((track) => ({ ...track, queueId: nextQueueId++, requestedBy }));
+      musicQueue.push(...added);
+      return Promise.resolve(added);
+    },
+    removeMusic: (queueId) => {
+      const index = musicQueue.findIndex((track) => track.queueId === queueId);
+      const [removed] = index === -1 || trackVanishes ? [] : musicQueue.splice(index, 1);
+      controlCalls.push(`remove ${queueId}`);
+      return removed === undefined
+        ? Promise.reject(new VoiceControlError(404, "that track is no longer queued"))
+        : Promise.resolve(removed);
+    },
+    pauseMusic: (paused) => {
+      controlCalls.push(`pause ${String(paused)}`);
+      return Promise.resolve(musicState());
+    },
+    clearMusic: () => {
+      controlCalls.push("clear");
+      const cleared = musicQueue.splice(1).length;
+      return Promise.resolve(cleared);
+    },
+    moveMusic: (queueId, index) => {
+      controlCalls.push(`move ${queueId} to ${index}`);
+      return Promise.resolve(musicState());
+    },
+  };
+  const musicQueue: QueuedTrack[] = [];
+  let nextQueueId = 1;
+  let trackVanishes = false;
+  const musicState = () => {
+    const [current, ...queue] = musicQueue;
+    return {
+      current: current === undefined ? null : { ...current, positionMs: 0 },
+      paused: false,
+      queue,
+    };
+  };
+  const song = (id: string, title: string): YoutubeTrack => ({
+    id,
+    title,
+    channel: "chan",
+    durationMs: 180_000,
+  });
+  let releaseLookup: (() => void) | undefined;
+  const youtube = {
+    search: (query: string) => Promise.resolve([song("dQw4w9WgXcQ", `top hit for ${query}`)]),
+    resolve: async (link: string): Promise<Lookup> => {
+      if (link.includes("slow")) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+      }
+      if (link.includes("list=")) {
+        return { tracks: [song("aaaaaaaaaaa", "one"), song("bbbbbbbbbbb", "two")], skipped: 1 };
+      }
+      if (link.includes("youtu")) return { tracks: [song("ccccccccccc", "solo")], skipped: 0 };
+      throw new YoutubeError(400, "that is not a YouTube video or playlist link");
     },
   };
   const fakeRender = async (source: string, target: string, spec: EditSpec) => {
@@ -562,6 +637,7 @@ describe("web server", () => {
       allowance: new Allowance({
         leveling,
         ledger: new UsageLedger(db),
+        soundsOwnedBy: (userId) => store.soundsOwnedBy(userId),
         guildId: LEVELING_CONFIG.guildId,
         ownerId: OWNER_ID,
         timeZone: TZ,
@@ -584,6 +660,7 @@ describe("web server", () => {
         },
       },
       voiceControl,
+      youtube,
       editor: new AudioEditor({
         previewDir: join(root, "previews"),
         render: fakeRender,
@@ -840,45 +917,28 @@ describe("web server", () => {
     }
   });
 
-  it("pauses random sounds and changes how often they play", async () => {
+  it("turns voice recording on and off and tells the bot", async () => {
     const json = { "content-type": "application/json" };
     const put = (body: unknown) =>
-      call("/api/soundboard", { method: "PUT", headers: json, body: JSON.stringify(body) });
-    assert.deepEqual(await (await call("/api/soundboard")).json(), {
-      paused: false,
-      minMinutes: 5,
-      maxMinutes: 15,
-      canPlay: true,
-    });
+      call("/api/voice", { method: "PUT", headers: json, body: JSON.stringify(body) });
+    assert.deepEqual(await (await call("/api/voice")).json(), { canPlay: true, recording: false });
     controlCalls.length = 0;
-    assert.deepEqual(await (await put({ paused: true })).json(), {
-      paused: true,
-      minMinutes: 5,
-      maxMinutes: 15,
+    assert.deepEqual(await (await put({ recording: true })).json(), {
       canPlay: true,
+      recording: true,
+      applied: true,
     });
-    assert.equal(settings.get(SOUNDBOARD_KEYS.paused), "1");
-    assert.deepEqual(controlCalls, [], "pausing needs no reschedule");
+    assert.equal(settings.get(RECORDING_KEY), "1");
+    assert.deepEqual(controlCalls, ["settings"]);
+    assert.equal((await put({ recording: "yes" })).status, 400);
+    assert.equal((await put({})).status, 400);
 
-    const faster = (await (await put({ minMinutes: 1, maxMinutes: 3 })).json()) as {
-      paused: boolean;
-      minMinutes: number;
-    };
-    assert.deepEqual([faster.paused, faster.minMinutes], [true, 1]);
-    assert.deepEqual(controlCalls, ["reschedule"]);
-    assert.equal(settings.get(SOUNDBOARD_KEYS.maxMinutes), "3");
-
-    for (const bad of [
-      { paused: "yes" },
-      { minMinutes: 10, maxMinutes: 3 },
-      { minMinutes: 1.5 },
-      { maxMinutes: 2_000 },
-      { minMinutes: 0 },
-    ]) {
-      assert.equal((await put(bad)).status, 400, JSON.stringify(bad));
-    }
-    await put({ paused: false });
-    assert.equal(settings.get(SOUNDBOARD_KEYS.paused), "0");
+    botConnected = false;
+    const offline = (await (await put({ recording: false })).json()) as { applied: boolean };
+    botConnected = true;
+    assert.equal(offline.applied, false, "saved even when the bot can't be told right away");
+    assert.equal(settings.get(RECORDING_KEY), "0");
+    assert.deepEqual(await (await call("/api/voice")).json(), { canPlay: true, recording: false });
   });
 
   it("plays and stops sounds in voice through the bot", async () => {
@@ -1109,31 +1169,43 @@ describe("web server", () => {
     );
   };
 
-  it("refuses members everything but playing, adding, and deleting recordings", async () => {
-    const owned: [string, string][] = [
-      ["PUT", "/api/soundboard"],
-      ["POST", "/api/soundboard/stop"],
-      ["PUT", "/api/sounds?name=x.mp3"],
-      ["DELETE", "/api/sounds?path=x.mp3"],
-      ["POST", "/api/sounds/delete"],
-      ["POST", "/api/sounds/rename"],
-      ["POST", "/api/sounds/edit?path=x.mp3"],
-      ["POST", "/api/sounds/preview?path=x.mp3"],
-      ["PUT", "/api/sounds/favorite"],
-      ["POST", "/api/recordings/delete"],
-      ["POST", "/api/recordings/1/edit"],
-      ["POST", "/api/recordings/1/preview"],
-      ["PUT", "/api/recordings/1/favorite"],
-      ["GET", "/api/previews/0123456789abcdef01234567"],
+  it("refuses members owner actions and changes to sounds they did not add", async () => {
+    const owned: [string, string, string][] = [
+      ["PUT", "/api/voice", "{}"],
+      ["POST", "/api/soundboard/stop", "{}"],
+      ["DELETE", "/api/sounds?path=mine.mp3", ""],
+      ["POST", "/api/sounds/delete", JSON.stringify({ paths: ["mine.mp3"] })],
+      ["POST", "/api/sounds/rename", JSON.stringify({ path: "mine.mp3", name: "x" })],
+      ["POST", "/api/sounds/edit?path=mine.mp3", "{}"],
+      ["POST", "/api/sounds/preview?path=mine.mp3", "{}"],
+      ["PUT", "/api/sounds/favorite", "{}"],
+      ["POST", "/api/recordings/delete", "{}"],
+      ["POST", "/api/recordings/1/edit", "{}"],
+      ["POST", "/api/recordings/1/preview", "{}"],
+      ["PUT", "/api/recordings/1/favorite", "{}"],
+      ["POST", "/api/music/pause", "{}"],
+      ["POST", "/api/music/clear", "{}"],
+      ["POST", "/api/music/move", "{}"],
     ];
-    for (const [method, path] of owned) {
-      const response = await asMember(path, { method, body: method === "GET" ? null : "{}" });
+    for (const [method, path, body] of owned) {
+      const response = await asMember(path, {
+        method,
+        headers: { "content-type": "application/json" },
+        body,
+      });
       assert.equal(response.status, 403, `${method} ${path}`);
     }
-    for (const path of ["/", "/api/sounds", "/api/recordings", "/api/recordings/users"]) {
+    for (const path of [
+      "/",
+      "/api/sounds",
+      "/api/recordings",
+      "/api/recordings/users",
+      "/api/voice",
+      "/api/music",
+    ]) {
       assert.equal((await asMember(path)).status, 200, path);
     }
-    assert.equal((await asMember("/api/soundboard")).status, 200);
+    assert.equal((await asMember("/api/previews/0123456789abcdef01234567")).status, 404);
   });
 
   it("gives members gold from XP and allowances scaled to the top non-owner level", async () => {
@@ -1164,6 +1236,14 @@ describe("web server", () => {
       freePerDay: 1,
       freeLeftToday: 1,
     });
+    assert.deepEqual(status.skip, {
+      free: true,
+      cost: 0,
+      paidToday: 0,
+      freePerDay: 2,
+      freeLeftToday: 2,
+    });
+    assert.deepEqual(status.sounds, { owned: 0, cap: 5 });
   });
 
   it("charges members doubling gold for plays past the free rate and refunds failed ones", async () => {
@@ -1238,5 +1318,127 @@ describe("web server", () => {
     assert.equal(await costOf(await remove(mine)), 0);
     assert.equal(store.get(mine), undefined);
     assert.equal((await memberStatus()).remove.freeLeftToday, 0);
+  });
+
+  it("lets members add sounds up to their level's cap and change only their own", async () => {
+    const json = { "content-type": "application/json" };
+    const upload = (name: string) =>
+      asMember(`/api/sounds?name=${encodeURIComponent(name)}`, { method: "PUT", body: "AUDIO" });
+    assert.deepEqual((await memberStatus()).sounds, { owned: 3, cap: 5 }, "added recordings count");
+    assert.equal((await upload("gjp one.mp3")).status, 201);
+    assert.equal((await upload("gjp two.mp3")).status, 201);
+    const full = await upload("gjp three.mp3");
+    assert.equal(full.status, 403);
+    assert.match(await errorOf(full), /5 of 5 sounds/);
+    assert.ok(!(await readdir(soundsDir())).includes("gjp three.mp3"));
+
+    const listed = (await (await asMember("/api/sounds")).json()) as {
+      sounds: { path: string; addedBy: { userId: string; username: string } | null }[];
+    };
+    const addedBy = (path: string) => listed.sounds.find((sound) => sound.path === path)?.addedBy;
+    assert.deepEqual(addedBy("gjp one.mp3"), { userId: MEMBER_ID, username: "gjp" });
+    assert.equal(addedBy("horn.mp3")?.userId, OWNER_ID);
+
+    const renamed = await asMember("/api/sounds/rename", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ path: "gjp one.mp3", name: "gjp first" }),
+    });
+    assert.deepEqual(await renamed.json(), { path: "gjp first.mp3" });
+    const trimmed = await asMember("/api/sounds/edit?path=gjp%20two.mp3", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ startMs: 0, endMs: 1000, noise: "off", clarity: false }),
+    });
+    assert.equal(trimmed.status, 200);
+    const mixed = await asMember("/api/sounds/delete", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ paths: ["gjp first.mp3", "horn.mp3"] }),
+    });
+    assert.equal(mixed.status, 403);
+    assert.ok((await readdir(soundsDir())).includes("gjp first.mp3"), "nothing deleted");
+    assert.equal(
+      (await asMember("/api/sounds?path=gjp%20first.mp3", { method: "DELETE" })).status,
+      200,
+    );
+    assert.deepEqual((await memberStatus()).sounds, { owned: 4, cap: 5 });
+    assert.equal((await upload("gjp three.mp3")).status, 201);
+  });
+
+  it("queues YouTube music for free and charges for skipping other people's tracks", async () => {
+    const json = { "content-type": "application/json" };
+    const queue = (as: typeof call, url: string) =>
+      as("/api/music/queue", { method: "POST", headers: json, body: JSON.stringify({ url }) });
+    const skip = (as: typeof call, queueId: number | undefined) =>
+      as("/api/music/skip", { method: "POST", headers: json, body: JSON.stringify({ queueId }) });
+    const state = async () =>
+      (await (await asMember("/api/music")).json()) as {
+        current: QueuedTrack | null;
+        queue: QueuedTrack[];
+      };
+    const goldBefore = (await memberStatus()).gold;
+
+    assert.deepEqual(await (await queue(call, "https://youtu.be/dQw4w9WgXcQ")).json(), {
+      queued: 1,
+      skipped: 0,
+      first: {
+        ...song("ccccccccccc", "solo"),
+        queueId: 1,
+        requestedBy: { id: OWNER_ID, username: "jaime" },
+      },
+    });
+    const searched = (await (await asMember("/api/music/search?q=rick")).json()) as {
+      results: YoutubeTrack[];
+    };
+    assert.equal(searched.results[0]?.title, "top hit for rick");
+    const playlist = (await (
+      await queue(asMember, "https://www.youtube.com/playlist?list=PLx")
+    ).json()) as { queued: number; skipped: number };
+    assert.deepEqual([playlist.queued, playlist.skipped], [2, 1]);
+    assert.equal((await queue(asMember, "never gonna")).status, 400);
+    await queue(call, "https://youtu.be/dQw4w9WgXcQ");
+    await queue(call, "https://youtu.be/dQw4w9WgXcQ");
+
+    const now = await state();
+    const playing = now.current;
+    assert.equal(playing?.requestedBy.id, OWNER_ID);
+    const mine = now.queue.find((track) => track.requestedBy.id === MEMBER_ID);
+    assert.equal(await costOf(await skip(asMember, mine?.queueId)), 0, "own tracks are free");
+    assert.equal(await costOf(await skip(asMember, playing.queueId)), 0);
+    const owners = (await state()).queue.filter((track) => track.requestedBy.id === OWNER_ID);
+    assert.equal(await costOf(await skip(asMember, owners[0]?.queueId)), 0);
+    const broke = await skip(asMember, owners[1]?.queueId);
+    assert.equal(broke.status, 402);
+    assert.match(await errorOf(broke), /costs 5 gold/);
+    assert.equal((await skip(asMember, 999)).status, 404);
+    trackVanishes = true;
+    clock += 24 * 60 * 60_000;
+    assert.equal((await skip(asMember, owners[1]?.queueId)).status, 404);
+    trackVanishes = false;
+    const status = await memberStatus();
+    assert.deepEqual([status.skip.freeLeftToday, status.gold], [2, goldBefore], "refunded");
+    assert.equal(await costOf(await skip(asMember, owners[1]?.queueId)), 0);
+
+    const slow = queue(asMember, "https://youtu.be/slow");
+    await waitFor(() => releaseLookup !== undefined);
+    const second = await queue(asMember, "https://youtu.be/dQw4w9WgXcQ");
+    assert.equal(second.status, 429);
+    releaseLookup?.();
+    assert.equal((await slow).status, 200);
+
+    controlCalls.length = 0;
+    await call("/api/music/pause", { method: "POST", headers: json, body: '{"paused":true}' });
+    await call("/api/music/move", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ queueId: 3, index: 0 }),
+    });
+    assert.equal(
+      (await call("/api/music/move", { method: "POST", headers: json, body: "{}" })).status,
+      400,
+    );
+    await call("/api/music/clear", { method: "POST", headers: json, body: "{}" });
+    assert.deepEqual(controlCalls, ["pause true", "move 3 to 0", "clear"]);
   });
 });

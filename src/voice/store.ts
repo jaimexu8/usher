@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS voice_clips (
 CREATE TABLE IF NOT EXISTS sound_favorites (
   path TEXT PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS sound_owners (
+  path TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  username TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sound_owners_user ON sound_owners (user_id);
 CREATE INDEX IF NOT EXISTS voice_clips_user ON voice_clips (user_id, started_at);
 CREATE TABLE IF NOT EXISTS voice_queue (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +62,11 @@ export interface VoiceClip {
   readonly soundFile: string | undefined;
   readonly peaks: number[] | undefined;
   readonly favorite: boolean;
+}
+
+export interface SoundOwner {
+  readonly userId: string;
+  readonly username: string;
 }
 
 export interface QueuedClip {
@@ -282,9 +293,42 @@ export class VoiceClipStore {
       .run(path);
   }
 
+  soundOwners(): Map<string, SoundOwner> {
+    const rows = this.#db.prepare(`SELECT path, user_id, username FROM sound_owners`).all() as {
+      path: string;
+      user_id: string;
+      username: string;
+    }[];
+    return new Map(rows.map((row) => [row.path, { userId: row.user_id, username: row.username }]));
+  }
+
+  soundOwner(path: string): SoundOwner | undefined {
+    const row = this.#db
+      .prepare(`SELECT user_id, username FROM sound_owners WHERE path = ?`)
+      .get(path) as { user_id: string; username: string } | undefined;
+    return row === undefined ? undefined : { userId: row.user_id, username: row.username };
+  }
+
+  setSoundOwner(path: string, owner: SoundOwner): void {
+    this.#db
+      .prepare(
+        `INSERT INTO sound_owners (path, user_id, username) VALUES (?, ?, ?)
+         ON CONFLICT (path) DO UPDATE SET user_id = excluded.user_id, username = excluded.username`,
+      )
+      .run(path, owner.userId, owner.username);
+  }
+
+  soundsOwnedBy(userId: string): number {
+    const row = this.#db
+      .prepare(`SELECT COUNT(*) AS count FROM sound_owners WHERE user_id = ?`)
+      .get(userId) as { count: number };
+    return row.count;
+  }
+
   forgetSound(path: string): void {
     this.#db.prepare(`UPDATE voice_clips SET sound_file = NULL WHERE sound_file = ?`).run(path);
     this.#db.prepare(`DELETE FROM sound_favorites WHERE path = ?`).run(path);
+    this.#db.prepare(`DELETE FROM sound_owners WHERE path = ?`).run(path);
   }
 
   replaceAudio(id: number, durationMs: number): void {
@@ -296,6 +340,7 @@ export class VoiceClipStore {
   renameSound(from: string, to: string): void {
     this.#db.prepare(`UPDATE voice_clips SET sound_file = ? WHERE sound_file = ?`).run(to, from);
     this.#db.prepare(`UPDATE sound_favorites SET path = ? WHERE path = ?`).run(to, from);
+    this.#db.prepare(`UPDATE sound_owners SET path = ? WHERE path = ?`).run(to, from);
   }
 
   setPeaks(id: number, peaks: readonly number[]): void {
