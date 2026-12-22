@@ -746,6 +746,20 @@ describe("web server", () => {
     assert.match(login.headers.get("content-security-policy") ?? "", /default-src 'self'/);
   });
 
+  it("serves the site icons without a session", async () => {
+    cookie = "";
+    for (const [path, type] of Object.entries({
+      "/favicon.ico": "image/x-icon",
+      "/favicon.svg": "image/svg+xml",
+      "/apple-touch-icon.png": "image/png",
+    })) {
+      const icon = await call(path);
+      assert.equal(icon.status, 200, path);
+      assert.equal(icon.headers.get("content-type"), type);
+      assert.ok((await icon.arrayBuffer()).byteLength > 0, path);
+    }
+  });
+
   it("signs in with Discord only when the state matches and the user is a member", async () => {
     const start = async () => {
       const response = await call("/auth/discord");

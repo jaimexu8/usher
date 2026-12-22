@@ -77,6 +77,9 @@ function loadAssets(): Map<string, StaticAsset> {
   add("/static/app.js", "app.js", "text/javascript; charset=utf-8");
   add("/static/login.js", "login.js", "text/javascript; charset=utf-8");
   add("/static/style.css", "style.css", "text/css; charset=utf-8");
+  add("/favicon.ico", "favicon.ico", "image/x-icon");
+  add("/favicon.svg", "favicon.svg", "image/svg+xml");
+  add("/apple-touch-icon.png", "apple-touch-icon.png", "image/png");
   return assets;
 }
 
