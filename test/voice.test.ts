@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { describe, it } from "node:test";
+import OpusScript from "opusscript";
 import {
   AudioPlayerStatus,
   StreamType,
@@ -42,6 +43,7 @@ import {
   type PlayOptions,
   type QueuedTrack,
 } from "../src/voice/music.ts";
+import { FRAME_BYTES, FRAME_SAMPLES, opusWithLiveGain } from "../src/voice/live-volume.ts";
 import { VoiceOutput, type OutputConnection } from "../src/voice/output.ts";
 import {
   RECORDING_KEY,
@@ -598,7 +600,7 @@ describe("MusicPlayer", () => {
     assert.equal(music.state().queue[0]?.title, first?.title, "it comes right after the next one");
   });
 
-  it("seeks and changes volume by restarting the song at the right spot", () => {
+  it("seeks by restarting the song and changes volume live without restarting", () => {
     const { player, music, starts } = setup();
     assert.throws(() => {
       music.seek(1_000);
@@ -607,18 +609,18 @@ describe("MusicPlayer", () => {
     music.seek(30_000);
     player.advance(5_000);
     assert.equal(music.state().current?.positionMs, 35_000);
+    const gain = () => starts.at(-1)?.gain() ?? Number.NaN;
+    assert.equal(gain(), 1);
     music.setVolume(40);
+    assert.equal(music.state().volume, 40);
+    assert.ok(Math.abs(gain() - 0.4 ** 1.660964) < 1e-9, "the playing stream gets quieter at once");
     music.seek(999_999);
     assert.deepEqual(
-      starts.map(({ startMs, volume }) => [startMs, volume]),
-      [
-        [0, 100],
-        [30_000, 100],
-        [35_000, 40],
-        [59_000, 40],
-      ],
+      starts.map(({ startMs }) => startMs),
+      [0, 30_000, 59_000],
+      "a volume change does not restart the song",
     );
-    assert.equal(music.state().volume, 40);
+    assert.ok(Math.abs(gain() - 0.4 ** 1.660964) < 1e-9, "a restarted song keeps the volume");
     player.end(1_000);
     assert.equal(music.state().current, null, "a restarted song still ends normally");
     assert.equal(music.state().history[0]?.title, "a");
@@ -787,6 +789,60 @@ describe("YouTube lookups", () => {
     output = "<html>";
     await rejects(youtube.search("rick"), 502, /could not search/);
     assert.equal(calls.length, 6, "an empty search never runs yt-dlp");
+  });
+});
+
+describe("live music volume", () => {
+  const sine = (frames: number) => {
+    const pcm = Buffer.alloc(frames * FRAME_BYTES);
+    for (let i = 0; i < frames * FRAME_SAMPLES; i += 1) {
+      const value = Math.round(10_000 * Math.sin((2 * Math.PI * 440 * i) / 48_000));
+      pcm.writeInt16LE(value, i * 4);
+      pcm.writeInt16LE(value, i * 4 + 2);
+    }
+    return pcm;
+  };
+  const loudness = (decoder: OpusScript, packet: Buffer) => {
+    const pcm = decoder.decode(packet);
+    let sum = 0;
+    for (let i = 0; i < pcm.length; i += 2) sum += pcm.readInt16LE(i) ** 2;
+    return Math.sqrt(sum / (pcm.length / 2));
+  };
+
+  it("applies a volume change to the very next packets, not to buffered audio", () => {
+    let gain = 1;
+    const source = new PassThrough({ highWaterMark: 1 << 20 });
+    source.end(sine(200));
+    const opus = opusWithLiveGain(source, () => gain);
+    const decoder = new OpusScript(48_000, 2, OpusScript.Application.AUDIO);
+    const levels: number[] = [];
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        if (i === 30) gain = 0.1;
+        const packet = opus.read() as Buffer | null;
+        assert.ok(packet !== null, `packet ${i}`);
+        levels.push(loudness(decoder, packet));
+      }
+      const before = levels[29] ?? 0;
+      assert.ok(before > 5_000, `full volume first (${before})`);
+      assert.ok((levels[31] ?? Infinity) < before * 0.2, `quiet one packet later (${levels[31]})`);
+      assert.ok((levels[39] ?? Infinity) < before * 0.15);
+    } finally {
+      decoder.delete();
+      opus.destroy();
+    }
+  });
+
+  it("pads the last partial frame, ends with the source, and stops the source when destroyed", async () => {
+    const partial = new PassThrough();
+    partial.end(Buffer.concat([sine(2), Buffer.alloc(100)]));
+    const opus = opusWithLiveGain(partial, () => 1);
+    assert.equal((await opus.toArray()).length, 3);
+    const source = new PassThrough();
+    const early = opusWithLiveGain(source, () => 1);
+    early.destroy();
+    await tick();
+    assert.equal(source.destroyed, true);
   });
 });
 

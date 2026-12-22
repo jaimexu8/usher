@@ -9,6 +9,7 @@ export const LOOP_MODES = ["off", "queue", "track"] as const;
 const EARLY_END_MARGIN_MS = 5_000;
 const RESTART_AFTER_MS = 5_000;
 const SEEK_END_MARGIN_MS = 1_000;
+const VOLUME_CURVE = 1.660964;
 
 export type LoopMode = (typeof LOOP_MODES)[number];
 export type TrackStatus = "starting" | "playing" | "paused" | "held";
@@ -41,7 +42,7 @@ export interface MusicState {
 
 export interface PlayOptions {
   readonly startMs: number;
-  readonly volume: number;
+  readonly gain: () => number;
 }
 
 export class MusicError extends Error {
@@ -245,8 +246,6 @@ export class MusicPlayer {
     const next = Math.max(0, Math.min(MAX_VOLUME, Math.round(volume)));
     if (next === this.#volume) return;
     this.#volume = next;
-    const current = this.#current;
-    if (current !== undefined) this.#start(current, this.#position());
     this.#changed();
   }
 
@@ -288,6 +287,8 @@ export class MusicPlayer {
     this.#detach();
     this.#player.stop(true);
   }
+
+  readonly #gain = (): number => (this.#volume / MAX_VOLUME) ** VOLUME_CURVE;
 
   #position(): number {
     return this.#current === undefined
@@ -359,7 +360,7 @@ export class MusicPlayer {
     this.#current = track;
     this.#offsetMs = startMs;
     try {
-      this.#resource = this.#createResource(track, { startMs, volume: this.#volume });
+      this.#resource = this.#createResource(track, { startMs, gain: this.#gain });
       this.#player.play(this.#resource);
     } catch (error: unknown) {
       this.#log.warn(`could not start ${track.id}: ${(error as Error).message}`);

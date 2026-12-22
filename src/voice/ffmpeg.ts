@@ -4,26 +4,26 @@ import type { Logger } from "../log.ts";
 
 export interface StreamOptions {
   readonly startMs?: number;
-  readonly volume?: number;
+  readonly output?: "ogg-opus" | "pcm";
 }
 
-export function oggOpusStream(
+export function audioStream(
   input: string | Readable,
   label: string,
   log: Logger,
   options: StreamOptions = {},
 ): Readable {
-  const { startMs = 0, volume = 100 } = options;
-  const filters = ["loudnorm=I=-16:TP=-1.5:LRA=11"];
-  if (volume !== 100) filters.push(`volume=${(volume / 100).toFixed(2)}`);
+  const { startMs = 0, output = "ogg-opus" } = options;
   const ffmpeg = spawn(
     "ffmpeg",
     [
       ...["-hide_banner", "-loglevel", "error"],
       ...(startMs > 0 ? ["-ss", (startMs / 1000).toFixed(3)] : []),
       ...["-i", typeof input === "string" ? input : "pipe:0", "-vn"],
-      ...["-af", filters.join(","), "-ar", "48000", "-ac", "2"],
-      ...["-c:a", "libopus", "-b:a", "96k", "-f", "ogg", "pipe:1"],
+      ...["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2"],
+      ...(output === "pcm"
+        ? ["-f", "s16le", "pipe:1"]
+        : ["-c:a", "libopus", "-b:a", "96k", "-f", "ogg", "pipe:1"]),
     ],
     { stdio: ["pipe", "pipe", "pipe"] },
   );

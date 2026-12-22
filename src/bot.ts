@@ -34,7 +34,8 @@ import { Store } from "./store.ts";
 import { VoiceRecorder } from "./voice/recorder.ts";
 import { Transcriber } from "./voice/transcriber.ts";
 import { startVoiceControl } from "./voice/control-http.ts";
-import { oggOpusStream } from "./voice/ffmpeg.ts";
+import { audioStream } from "./voice/ffmpeg.ts";
+import { opusWithLiveGain } from "./voice/live-volume.ts";
 import { MusicPlayer } from "./voice/music.ts";
 import { VoiceOutput } from "./voice/output.ts";
 import { readRecordingEnabled } from "./voice/settings.ts";
@@ -378,11 +379,14 @@ export class Bot {
     const audio = new YoutubeAudio({ log: musicLog });
     const music = new MusicPlayer({
       player: output.music,
-      createResource: (track, options) =>
-        createAudioResource(oggOpusStream(audio.stream(track.id), track.id, musicLog, options), {
-          inputType: StreamType.OggOpus,
-          metadata: track,
-        }),
+      createResource: (track, { startMs, gain }) =>
+        createAudioResource(
+          opusWithLiveGain(
+            audioStream(audio.stream(track.id), track.id, musicLog, { startMs, output: "pcm" }),
+            gain,
+          ),
+          { inputType: StreamType.Opus, metadata: track },
+        ),
       isConnected: () => output.connected(),
       prepare: (id) => {
         audio.prepare(id);

@@ -765,7 +765,6 @@ export function createWebServer(deps: WebServerDeps): Server {
         throw new HttpError(400, `volume must be a whole number from 0 to ${MAX_VOLUME}`);
       }
       sendJson(res, 200, await control().musicVolume(volume));
-      log.info(`${viewer.username} set music volume to ${volume}%`);
       return;
     }
 

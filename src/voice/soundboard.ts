@@ -1,7 +1,7 @@
 import { extname, resolve, sep } from "node:path";
 import { StreamType, createAudioResource, type AudioResource } from "@discordjs/voice";
 import type { Logger } from "../log.ts";
-import { oggOpusStream } from "./ffmpeg.ts";
+import { audioStream } from "./ffmpeg.ts";
 import type { VoiceOutput } from "./output.ts";
 
 export const SOUND_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -46,7 +46,7 @@ export class Soundboard {
     this.#createResource =
       deps.createResource ??
       ((file) =>
-        createAudioResource(oggOpusStream(file, file, this.#log), {
+        createAudioResource(audioStream(file, file, this.#log), {
           inputType: StreamType.OggOpus,
           metadata: file,
         }));

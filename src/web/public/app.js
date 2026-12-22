@@ -1131,6 +1131,10 @@ const loopButton = /** @type {HTMLButtonElement} */ (byId("music-loop"));
 let music = null;
 let musicLoadedAt = 0;
 let seeking = false;
+let volumeHeld = false;
+let volumeSending = false;
+/** @type {number | undefined} */
+let volumeWanted;
 let musicWatching = false;
 
 /** @type {Record<LoopMode, { next: LoopMode, label: string }>} */
@@ -1428,8 +1432,10 @@ function renderPlayer(state) {
     state.loop === "track" ? "repeatOne" : "repeat",
     LOOP_STEPS[state.loop].label,
   );
-  if (document.activeElement !== volumeInput) volumeInput.value = String(state.volume);
-  volumeInput.title = `Volume ${state.volume}%`;
+  if (!volumeHeld && !volumeSending && volumeWanted === undefined) {
+    volumeInput.value = String(state.volume);
+    volumeInput.title = `Volume ${state.volume}%`;
+  }
   drawProgress();
 }
 
@@ -1564,9 +1570,40 @@ seekInput.addEventListener("change", () => {
   musicAction("/api/music/seek", { positionMs: Number(seekInput.value) * 1000 });
 });
 
-volumeInput.addEventListener("change", () => {
-  musicAction("/api/music/volume", { volume: Number(volumeInput.value) });
+function sendVolume() {
+  if (volumeSending || volumeWanted === undefined) return;
+  const volume = volumeWanted;
+  volumeWanted = undefined;
+  volumeSending = true;
+  postJson("/api/music/volume", { volume })
+    .then(
+      (state) => {
+        if (volumeWanted === undefined && !volumeHeld)
+          renderMusic(/** @type {MusicState} */ (state));
+      },
+      (/** @type {unknown} */ error) => {
+        toast(errorMessage(error));
+      },
+    )
+    .finally(() => {
+      volumeSending = false;
+      sendVolume();
+    });
+}
+
+volumeInput.addEventListener("input", () => {
+  volumeWanted = Number(volumeInput.value);
+  volumeInput.title = `Volume ${volumeInput.value}%`;
+  sendVolume();
 });
+volumeInput.addEventListener("pointerdown", () => {
+  volumeHeld = true;
+});
+for (const type of ["pointerup", "pointercancel", "change"]) {
+  volumeInput.addEventListener(type, () => {
+    volumeHeld = false;
+  });
+}
 
 byId("queue-clear").addEventListener("click", () => {
   if (!confirm("Clear every song waiting in the queue?")) return;
