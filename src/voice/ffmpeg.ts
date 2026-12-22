@@ -2,13 +2,27 @@ import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
 import type { Logger } from "../log.ts";
 
-export function oggOpusStream(input: string | Readable, label: string, log: Logger): Readable {
+export interface StreamOptions {
+  readonly startMs?: number;
+  readonly volume?: number;
+}
+
+export function oggOpusStream(
+  input: string | Readable,
+  label: string,
+  log: Logger,
+  options: StreamOptions = {},
+): Readable {
+  const { startMs = 0, volume = 100 } = options;
+  const filters = ["loudnorm=I=-16:TP=-1.5:LRA=11"];
+  if (volume !== 100) filters.push(`volume=${(volume / 100).toFixed(2)}`);
   const ffmpeg = spawn(
     "ffmpeg",
     [
       ...["-hide_banner", "-loglevel", "error"],
+      ...(startMs > 0 ? ["-ss", (startMs / 1000).toFixed(3)] : []),
       ...["-i", typeof input === "string" ? input : "pipe:0", "-vn"],
-      ...["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2"],
+      ...["-af", filters.join(","), "-ar", "48000", "-ac", "2"],
       ...["-c:a", "libopus", "-b:a", "96k", "-f", "ogg", "pipe:1"],
     ],
     { stdio: ["pipe", "pipe", "pipe"] },

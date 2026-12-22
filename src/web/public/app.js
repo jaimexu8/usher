@@ -31,6 +31,11 @@ const ICONS = {
   edit: "M4 17.25V20h2.75L16.8 9.95l-2.75-2.75zM19.7 7.04a1 1 0 0 0 0-1.41l-1.33-1.33a1 1 0 0 0-1.41 0l-1.2 1.2 2.75 2.75z",
   stop: "M7 7h10v10H7z",
   skip: "M6 18l8.5-6L6 6zm10-12v12h2V6z",
+  previous: "M6 6h2v12H6zm3.5 6 8.5 6V6z",
+  shuffle:
+    "M10.59 9.17 5.41 4 4 5.41l5.17 5.17zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04z",
+  repeat: "M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2z",
+  repeatOne: "M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2zm-4-2V9h-1l-2 1v1h1.5v4z",
   up: "M7 14l5-5 5 5z",
   down: "M7 10l5 5 5-5z",
   star: "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z",
@@ -678,7 +683,7 @@ function showTab(name) {
     /* storage unavailable */
   }
   if (name === "sounds") void loadSounds();
-  else if (name === "music") void loadMusic();
+  else if (name === "music") void watchMusic();
   else void loadRecordings(true);
 }
 
@@ -1104,21 +1109,74 @@ byId("voice-stop").addEventListener("click", () => {
 /**
  * @typedef {{ id: string, title: string, channel: string | null, durationMs: number }} YoutubeTrack
  * @typedef {YoutubeTrack & { queueId: number, requestedBy: { id: string, username: string } }} QueuedTrack
- * @typedef {{ current: (QueuedTrack & { positionMs: number }) | null, paused: boolean,
- *   queue: QueuedTrack[] }} MusicState
+ * @typedef {"starting" | "playing" | "paused" | "held"} TrackStatus
+ * @typedef {"off" | "queue" | "track"} LoopMode
+ * @typedef {{ version: number, current: (QueuedTrack & { positionMs: number, status: TrackStatus }) | null,
+ *   paused: boolean, loop: LoopMode, shuffle: boolean, volume: number, queue: QueuedTrack[],
+ *   history: QueuedTrack[] }} MusicState
  */
 
 const musicForm = /** @type {HTMLFormElement} */ (byId("music-form"));
 const musicInput = /** @type {HTMLInputElement} */ (byId("music-input"));
 const musicSubmit = /** @type {HTMLButtonElement} */ (byId("music-submit"));
 const musicResults = byId("music-results");
+const seekInput = /** @type {HTMLInputElement} */ (byId("now-seek"));
+const volumeInput = /** @type {HTMLInputElement} */ (byId("music-volume"));
+const shuffleButton = /** @type {HTMLButtonElement} */ (byId("music-shuffle"));
+const previousButton = /** @type {HTMLButtonElement} */ (byId("music-previous"));
+const musicPlayButton = /** @type {HTMLButtonElement} */ (byId("music-play"));
+const skipCurrentButton = /** @type {HTMLButtonElement} */ (byId("music-skip"));
+const loopButton = /** @type {HTMLButtonElement} */ (byId("music-loop"));
 /** @type {MusicState | null} */
 let music = null;
 let musicLoadedAt = 0;
+let seeking = false;
+let musicWatching = false;
+
+/** @type {Record<LoopMode, { next: LoopMode, label: string }>} */
+const LOOP_STEPS = {
+  off: { next: "queue", label: "Loop is off. Loop the queue" },
+  queue: { next: "track", label: "Looping the queue. Loop this song" },
+  track: { next: "off", label: "Looping this song. Stop looping" },
+};
+
+/**
+ * @param {HTMLElement} element
+ * @param {keyof typeof ICONS} name
+ * @param {string} label
+ */
+function setIcon(element, name, label) {
+  element.replaceChildren(icon(name));
+  element.setAttribute("aria-label", label);
+  element.title = label;
+}
+
+setIcon(shuffleButton, "shuffle", "Shuffle");
+setIcon(previousButton, "previous", "Previous song, or restart this one");
+setIcon(musicPlayButton, "play", "Play");
+setIcon(skipCurrentButton, "skip", "Skip");
+setIcon(loopButton, "repeat", LOOP_STEPS.off.label);
+byId("volume-icon").replaceChildren(icon("voice"));
 
 /** @param {string} id */
 function youtubeUrl(id) {
   return `https://www.youtube.com/watch?v=${id}`;
+}
+
+/** @param {string} id */
+function thumbnailUrl(id) {
+  return `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+}
+
+/** @param {string} id */
+function thumbnail(id) {
+  return h("img", {
+    class: "thumb",
+    src: thumbnailUrl(id),
+    alt: "",
+    loading: "lazy",
+    referrerpolicy: "no-referrer",
+  });
 }
 
 /** @param {string} text */
@@ -1134,26 +1192,76 @@ function addedBy(track) {
   return track.requestedBy.id === myId ? "added by you" : `added by ${track.requestedBy.username}`;
 }
 
+/** @param {QueuedTrack} track */
+function mine(track) {
+  return track.requestedBy.id === myId;
+}
+
 /** @param {string} url */
 async function queueLink(url) {
+  const body = /** @type {{ queued: number, skipped: number, first: QueuedTrack | null }} */ (
+    await postJson("/api/music/queue", { url })
+  );
+  const what =
+    body.queued === 1 && body.first !== null ? body.first.title : plural(body.queued, "song");
+  const skipped = body.skipped > 0 ? ` (${plural(body.skipped, "video")} skipped)` : "";
+  toast(`Queued ${what}${skipped}`);
+}
+
+/**
+ * @param {HTMLButtonElement} button
+ * @param {string} url
+ */
+function queueFromButton(button, url) {
+  button.disabled = true;
+  queueLink(url)
+    .catch((/** @type {unknown} */ error) => {
+      toast(errorMessage(error));
+    })
+    .finally(() => {
+      button.disabled = false;
+    });
+}
+
+/** @param {string} url */
+async function queueTyped(url) {
   musicSubmit.disabled = true;
   try {
-    const body = /** @type {{ queued: number, skipped: number, first: QueuedTrack | null }} */ (
-      await postJson("/api/music/queue", { url })
-    );
-    const what =
-      body.queued === 1 && body.first !== null ? body.first.title : plural(body.queued, "song");
-    const skipped = body.skipped > 0 ? ` (${plural(body.skipped, "video")} skipped)` : "";
-    toast(`Queued ${what}${skipped}`);
+    await queueLink(url);
     musicInput.value = "";
     musicResults.hidden = true;
     musicResults.replaceChildren();
-    await loadMusic();
   } catch (error) {
     toast(errorMessage(error));
   } finally {
     musicSubmit.disabled = false;
   }
+}
+
+/** @param {YoutubeTrack} result */
+function resultRow(result) {
+  const add = h("button", { type: "button", class: "pill" }, icon("add"), "Add");
+  add.addEventListener("click", () => {
+    queueFromButton(add, youtubeUrl(result.id));
+  });
+  return h(
+    "li",
+    { class: "row music-row" },
+    thumbnail(result.id),
+    h(
+      "div",
+      { class: "row-main" },
+      h("span", { class: "row-name", title: result.title }, result.title),
+      h(
+        "span",
+        { class: "meta" },
+        [result.channel, formatDuration(result.durationMs)]
+          .filter((part) => part !== null)
+          .join(" · "),
+      ),
+    ),
+    add,
+  );
 }
 
 /** @param {string} query */
@@ -1167,32 +1275,7 @@ async function searchMusic(query) {
     musicResults.replaceChildren(
       ...(results.length === 0
         ? [h("li", { class: "empty" }, "No videos under 15 minutes found.")]
-        : results.map((result) => {
-            const add = h("button", { type: "button", class: "pill" }, icon("add"), "Add");
-            add.addEventListener("click", () => {
-              add.disabled = true;
-              void queueLink(youtubeUrl(result.id)).finally(() => {
-                add.disabled = false;
-              });
-            });
-            return h(
-              "li",
-              { class: "row music-row" },
-              h(
-                "div",
-                { class: "row-main" },
-                h("span", { class: "row-name", title: result.title }, result.title),
-                h(
-                  "span",
-                  { class: "meta" },
-                  [result.channel, formatDuration(result.durationMs)]
-                    .filter((part) => part !== null)
-                    .join(" · "),
-                ),
-              ),
-              add,
-            );
-          })),
+        : results.map(resultRow)),
     );
   } catch (error) {
     toast(errorMessage(error));
@@ -1206,35 +1289,61 @@ musicForm.addEventListener("submit", (event) => {
   const text = musicInput.value.trim();
   if (text === "") return;
   const link = asYoutubeLink(text);
-  void (link === undefined ? searchMusic(text) : queueLink(link));
+  void (link === undefined ? searchMusic(text) : queueTyped(link));
 });
+
+/**
+ * @param {string} route
+ * @param {unknown} body
+ * @param {HTMLButtonElement | HTMLInputElement} [control]
+ */
+function musicAction(route, body, control) {
+  if (control !== undefined) control.disabled = true;
+  postJson(route, body)
+    .then(
+      (state) => {
+        renderMusic(/** @type {MusicState} */ (state));
+      },
+      (/** @type {unknown} */ error) => {
+        toast(errorMessage(error));
+      },
+    )
+    .finally(() => {
+      if (control !== undefined) control.disabled = false;
+    });
+}
 
 /**
  * @param {QueuedTrack} track
  * @param {boolean} playing
+ * @param {HTMLButtonElement} button
  */
-function skipButton(track, playing) {
-  const mine = track.requestedBy.id === myId;
-  const label = playing ? `Skip ${track.title}` : `Remove ${track.title} from the queue`;
-  const button = iconButton(playing ? "skip" : "trash", label, playing ? "icon" : "icon danger");
+function skipTrack(track, playing, button) {
+  const verb = playing ? "Skip" : "Remove";
+  if (!mine(track) && !confirmSpend("skip", `${verb} "${track.title}" (${addedBy(track)})`)) {
+    return;
+  }
+  button.disabled = true;
+  postJson("/api/music/skip", { queueId: track.queueId })
+    .then(
+      (body) => {
+        toast(`${playing ? "Skipped" : "Removed"} ${track.title}${paidNote(body)}`);
+      },
+      (/** @type {unknown} */ error) => {
+        toast(errorMessage(error));
+      },
+    )
+    .finally(() => {
+      button.disabled = false;
+      refreshMe();
+    });
+}
+
+/** @param {QueuedTrack} track */
+function removeButton(track) {
+  const button = iconButton("trash", `Remove ${track.title} from the queue`, "icon danger");
   button.addEventListener("click", () => {
-    const verb = playing ? "Skip" : "Remove";
-    if (!mine && !confirmSpend("skip", `${verb} "${track.title}" (${addedBy(track)})`)) return;
-    button.disabled = true;
-    postJson("/api/music/skip", { queueId: track.queueId })
-      .then(
-        (body) => {
-          toast(`${playing ? "Skipped" : "Removed"} ${track.title}${paidNote(body)}`);
-        },
-        (/** @type {unknown} */ error) => {
-          toast(errorMessage(error));
-        },
-      )
-      .finally(() => {
-        button.disabled = false;
-        refreshMe();
-        void loadMusic();
-      });
+    skipTrack(track, false, button);
   });
   return button;
 }
@@ -1246,57 +1355,86 @@ function trackMeta(track) {
     .join(" · ");
 }
 
-/**
- * @param {string} route
- * @param {unknown} body
- */
-function ownerMusicAction(route, body) {
-  postJson(route, body)
-    .catch((/** @type {unknown} */ error) => {
-      toast(errorMessage(error));
-    })
-    .finally(() => {
-      void loadMusic();
-    });
+/** @param {MusicState} state */
+function playerLabel(state) {
+  const { current } = state;
+  if (current === null) {
+    if (state.paused) return "Paused";
+    return state.queue.length > 0 ? "Waiting for voice" : "Nothing playing";
+  }
+  if (state.paused) return "Paused";
+  if (current.status === "starting") return "Starting…";
+  if (current.status === "held") return "Waiting for a sound to finish";
+  return "Now playing";
+}
+
+function positionMs() {
+  const current = music?.current;
+  if (current === undefined || current === null) return 0;
+  const moving = current.status === "playing" && music?.paused !== true;
+  const elapsed = moving ? Date.now() - musicLoadedAt : 0;
+  return Math.min(current.durationMs, current.positionMs + elapsed);
 }
 
 function drawProgress() {
   const current = music?.current;
   if (current === undefined || current === null) return;
-  const elapsed = music?.paused === true ? 0 : Date.now() - musicLoadedAt;
-  const position = Math.min(current.durationMs, current.positionMs + elapsed);
-  byId("now-bar").style.width = `${(position / current.durationMs) * 100}%`;
-  byId("now-label").textContent = `${music?.paused === true ? "Paused" : "Now playing"} · ${clock(
-    position / 1000,
-  )} / ${clock(current.durationMs / 1000)}`;
+  const position = positionMs();
+  byId("now-time").textContent = clock(position / 1000);
+  if (!seeking) seekInput.value = String(Math.floor(position / 1000));
 }
 
 /** @param {MusicState} state */
-function renderMusic(state) {
-  music = state;
-  musicLoadedAt = Date.now();
+function renderPlayer(state) {
   const { current } = state;
-  byId("now-playing").hidden = current === null;
-  byId("music-idle").hidden = current !== null;
-  if (current !== null) {
-    const title = /** @type {HTMLAnchorElement} */ (byId("now-title"));
+  const art = /** @type {HTMLImageElement} */ (byId("now-art"));
+  const title = /** @type {HTMLAnchorElement} */ (byId("now-title"));
+  byId("player").classList.toggle("idle", current === null);
+  byId("now-label").textContent = playerLabel(state);
+  if (current === null) {
+    art.hidden = true;
+    art.removeAttribute("src");
+    title.textContent = state.queue.length > 0 ? "" : "Add a song above";
+    title.removeAttribute("href");
+    byId("now-meta").textContent = "";
+    byId("now-time").textContent = "0:00";
+    byId("now-duration").textContent = "0:00";
+    seekInput.max = "0";
+    seekInput.value = "0";
+  } else {
+    const src = thumbnailUrl(current.id);
+    if (art.getAttribute("src") !== src) art.src = src;
+    art.hidden = false;
     title.textContent = current.title;
     title.href = youtubeUrl(current.id);
     byId("now-meta").textContent = trackMeta(current);
-    const actions = [skipButton(current, true)];
-    if (isOwner) {
-      const pause = iconButton(
-        state.paused ? "play" : "pause",
-        state.paused ? "Resume music" : "Pause music",
-      );
-      pause.addEventListener("click", () => {
-        ownerMusicAction("/api/music/pause", { paused: !state.paused });
-      });
-      actions.unshift(pause);
-    }
-    byId("now-actions").replaceChildren(...actions);
-    drawProgress();
+    byId("now-duration").textContent = clock(current.durationMs / 1000);
+    seekInput.max = String(Math.floor(current.durationMs / 1000));
   }
+  const canSteer = current !== null && (isOwner || mine(current));
+  seekInput.disabled = !canSteer;
+  seekInput.title = canSteer ? "Seek" : "Only the person who added this song can seek";
+  previousButton.disabled = current === null ? state.history.length === 0 : !canSteer;
+  const resumable = state.paused || current !== null;
+  musicPlayButton.disabled = !resumable;
+  const showPlay = state.paused || current === null;
+  setIcon(musicPlayButton, showPlay ? "play" : "pause", showPlay ? "Resume" : "Pause");
+  skipCurrentButton.disabled = current === null;
+  shuffleButton.setAttribute("aria-pressed", String(state.shuffle));
+  shuffleButton.title = state.shuffle ? "Shuffle is on" : "Shuffle";
+  loopButton.setAttribute("aria-pressed", String(state.loop !== "off"));
+  setIcon(
+    loopButton,
+    state.loop === "track" ? "repeatOne" : "repeat",
+    LOOP_STEPS[state.loop].label,
+  );
+  if (document.activeElement !== volumeInput) volumeInput.value = String(state.volume);
+  volumeInput.title = `Volume ${state.volume}%`;
+  drawProgress();
+}
+
+/** @param {MusicState} state */
+function renderQueue(state) {
   byId("queue-count").textContent = String(state.queue.length);
   byId("queue-clear").hidden = state.queue.length === 0;
   byId("music-queue").replaceChildren(
@@ -1307,6 +1445,7 @@ function renderMusic(state) {
             "li",
             { class: "row music-row" },
             h("span", { class: "queue-index meta" }, String(index + 1)),
+            thumbnail(track.id),
             h(
               "div",
               { class: "row-main" },
@@ -1320,37 +1459,125 @@ function renderMusic(state) {
             up.disabled = index === 0;
             down.disabled = index === state.queue.length - 1;
             up.addEventListener("click", () => {
-              ownerMusicAction("/api/music/move", { queueId: track.queueId, index: index - 1 });
+              musicAction("/api/music/move", { queueId: track.queueId, index: index - 1 }, up);
             });
             down.addEventListener("click", () => {
-              ownerMusicAction("/api/music/move", { queueId: track.queueId, index: index + 1 });
+              musicAction("/api/music/move", { queueId: track.queueId, index: index + 1 }, down);
             });
             row.append(up, down);
           }
-          row.append(skipButton(track, false));
+          row.append(removeButton(track));
           return row;
         })),
   );
 }
 
-async function loadMusic() {
+/** @param {MusicState} state */
+function renderHistory(state) {
+  byId("music-history-box").hidden = state.history.length === 0;
+  byId("music-history").replaceChildren(
+    ...state.history.map((track) => {
+      const again = h("button", { type: "button", class: "pill" }, icon("add"), "Add again");
+      again.addEventListener("click", () => {
+        queueFromButton(again, youtubeUrl(track.id));
+      });
+      return h(
+        "li",
+        { class: "row music-row" },
+        thumbnail(track.id),
+        h(
+          "div",
+          { class: "row-main" },
+          h("span", { class: "row-name", title: track.title }, track.title),
+          h("span", { class: "meta" }, trackMeta(track)),
+        ),
+        again,
+      );
+    }),
+  );
+}
+
+/** @param {MusicState} state */
+function renderMusic(state) {
+  if (music !== null && state.version < music.version) return;
+  music = state;
+  musicLoadedAt = Date.now();
+  byId("music-error").hidden = true;
+  renderPlayer(state);
+  renderQueue(state);
+  renderHistory(state);
+}
+
+/** @param {unknown} error */
+function showMusicError(error) {
+  byId("music-error").hidden = false;
+  byId("music-error").textContent = `Could not reach the music player: ${errorMessage(error)}`;
+}
+
+async function watchMusic() {
+  if (musicWatching) return;
+  musicWatching = true;
   try {
-    renderMusic(/** @type {MusicState} */ (await api("/api/music")));
-  } catch (error) {
-    byId("now-playing").hidden = true;
-    byId("music-idle").hidden = false;
-    byId("music-idle").textContent = `Could not load the music queue: ${errorMessage(error)}`;
+    while (activeTab === "music" && !document.hidden) {
+      try {
+        const after = music === null ? "" : `?after=${String(music.version)}`;
+        renderMusic(/** @type {MusicState} */ (await api(`/api/music${after}`)));
+      } catch (error) {
+        showMusicError(error);
+        await new Promise((resolve) => window.setTimeout(resolve, 5_000));
+      }
+    }
+  } finally {
+    musicWatching = false;
   }
 }
 
-byId("queue-clear").addEventListener("click", () => {
-  if (!confirm("Clear every song waiting in the queue?")) return;
-  ownerMusicAction("/api/music/clear", {});
+shuffleButton.addEventListener("click", () => {
+  musicAction("/api/music/shuffle", { shuffle: music?.shuffle !== true }, shuffleButton);
 });
 
-window.setInterval(() => {
-  if (activeTab === "music" && !document.hidden) void loadMusic();
-}, 5_000);
+loopButton.addEventListener("click", () => {
+  musicAction("/api/music/loop", { mode: LOOP_STEPS[music?.loop ?? "off"].next }, loopButton);
+});
+
+musicPlayButton.addEventListener("click", () => {
+  const paused = music?.paused === true || music?.current === null;
+  musicAction("/api/music/pause", { paused: !paused }, musicPlayButton);
+});
+
+previousButton.addEventListener("click", () => {
+  musicAction("/api/music/previous", {}, previousButton);
+});
+
+skipCurrentButton.addEventListener("click", () => {
+  const current = music?.current;
+  if (current !== undefined && current !== null) skipTrack(current, true, skipCurrentButton);
+});
+
+seekInput.addEventListener("input", () => {
+  seeking = true;
+  byId("now-time").textContent = clock(Number(seekInput.value));
+});
+
+seekInput.addEventListener("change", () => {
+  seeking = false;
+  musicAction("/api/music/seek", { positionMs: Number(seekInput.value) * 1000 });
+});
+
+volumeInput.addEventListener("change", () => {
+  musicAction("/api/music/volume", { volume: Number(volumeInput.value) });
+});
+
+byId("queue-clear").addEventListener("click", () => {
+  if (!confirm("Clear every song waiting in the queue?")) return;
+  postJson("/api/music/clear", {}).catch((/** @type {unknown} */ error) => {
+    toast(errorMessage(error));
+  });
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (activeTab === "music" && !document.hidden) void watchMusic();
+});
 window.setInterval(drawProgress, 1_000);
 
 /* ---------- Recordings ---------- */

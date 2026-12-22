@@ -39,7 +39,7 @@ import { MusicPlayer } from "./voice/music.ts";
 import { VoiceOutput } from "./voice/output.ts";
 import { readRecordingEnabled } from "./voice/settings.ts";
 import { Soundboard } from "./voice/soundboard.ts";
-import { streamYoutubeAudio } from "./voice/youtube.ts";
+import { YoutubeAudio } from "./voice/youtube.ts";
 
 const TOUCH_INTERVAL_MS = 60_000;
 
@@ -375,17 +375,18 @@ export class Bot {
     const output = new VoiceOutput();
     const soundboard = new Soundboard({ output, log: this.#log.child("sounds") });
     const musicLog = this.#log.child("music");
+    const audio = new YoutubeAudio({ log: musicLog });
     const music = new MusicPlayer({
       player: output.music,
-      createResource: (track) =>
-        createAudioResource(
-          oggOpusStream(streamYoutubeAudio(track.id, musicLog), track.id, musicLog),
-          {
-            inputType: StreamType.OggOpus,
-            metadata: track,
-          },
-        ),
+      createResource: (track, options) =>
+        createAudioResource(oggOpusStream(audio.stream(track.id), track.id, musicLog, options), {
+          inputType: StreamType.OggOpus,
+          metadata: track,
+        }),
       isConnected: () => output.connected(),
+      prepare: (id) => {
+        audio.prepare(id);
+      },
       log: musicLog,
     });
     const clips = this.#store.voice();

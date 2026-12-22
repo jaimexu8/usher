@@ -1,5 +1,8 @@
-import type { MusicState, QueuedTrack, Requester } from "../voice/music.ts";
+import type { LoopMode, MusicState, QueuedTrack, Requester } from "../voice/music.ts";
 import type { YoutubeTrack } from "../voice/youtube.ts";
+
+const REQUEST_TIMEOUT_MS = 5_000;
+const LONG_POLL_TIMEOUT_MS = 35_000;
 
 export class VoiceControlError extends Error {
   readonly status: number;
@@ -14,12 +17,17 @@ export interface VoiceControl {
   play(path: string, interrupt: boolean): Promise<void>;
   stop(): Promise<void>;
   applySettings(): Promise<void>;
-  music(): Promise<MusicState>;
+  music(after?: number): Promise<MusicState>;
   queueMusic(tracks: readonly YoutubeTrack[], requestedBy: Requester): Promise<QueuedTrack[]>;
   removeMusic(queueId: number): Promise<QueuedTrack>;
   pauseMusic(paused: boolean): Promise<MusicState>;
   clearMusic(): Promise<number>;
   moveMusic(queueId: number, index: number): Promise<MusicState>;
+  loopMusic(mode: LoopMode): Promise<MusicState>;
+  shuffleMusic(shuffle: boolean): Promise<MusicState>;
+  musicVolume(volume: number): Promise<MusicState>;
+  seekMusic(positionMs: number): Promise<MusicState>;
+  previousMusic(): Promise<{ done: "restarted" | "previous"; state: MusicState }>;
 }
 
 export class VoiceControlClient implements VoiceControl {
@@ -45,8 +53,13 @@ export class VoiceControlClient implements VoiceControl {
     await this.#request("/settings", {});
   }
 
-  async music(): Promise<MusicState> {
-    return (await this.#request("/music")) as MusicState;
+  async music(after?: number): Promise<MusicState> {
+    if (after === undefined) return (await this.#request("/music")) as MusicState;
+    return (await this.#request(
+      `/music?after=${String(after)}`,
+      undefined,
+      LONG_POLL_TIMEOUT_MS,
+    )) as MusicState;
   }
 
   async queueMusic(
@@ -76,7 +89,30 @@ export class VoiceControlClient implements VoiceControl {
     return (await this.#request("/music/move", { queueId, index })) as MusicState;
   }
 
-  async #request(route: string, body?: unknown): Promise<unknown> {
+  async loopMusic(mode: LoopMode): Promise<MusicState> {
+    return (await this.#request("/music/loop", { mode })) as MusicState;
+  }
+
+  async shuffleMusic(shuffle: boolean): Promise<MusicState> {
+    return (await this.#request("/music/shuffle", { shuffle })) as MusicState;
+  }
+
+  async musicVolume(volume: number): Promise<MusicState> {
+    return (await this.#request("/music/volume", { volume })) as MusicState;
+  }
+
+  async seekMusic(positionMs: number): Promise<MusicState> {
+    return (await this.#request("/music/seek", { positionMs })) as MusicState;
+  }
+
+  async previousMusic(): Promise<{ done: "restarted" | "previous"; state: MusicState }> {
+    return (await this.#request("/music/previous", {})) as {
+      done: "restarted" | "previous";
+      state: MusicState;
+    };
+  }
+
+  async #request(route: string, body?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<unknown> {
     let response: Response;
     try {
       response = await this.#fetch(new URL(route, this.#url), {
@@ -86,7 +122,7 @@ export class VoiceControlClient implements VoiceControl {
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw new VoiceControlError(503, "the bot is not reachable");

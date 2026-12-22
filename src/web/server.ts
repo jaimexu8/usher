@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import type { Logger } from "../log.ts";
 import { computePeaks } from "./peaks.ts";
 import { soundBaseName } from "../voice/naming.ts";
-import type { QueuedTrack } from "../voice/music.ts";
+import { MAX_VOLUME, isLoopMode, type MusicState, type QueuedTrack } from "../voice/music.ts";
 import {
   readRecordingEnabled,
   saveRecordingEnabled,
@@ -54,7 +54,7 @@ const AUDIO_TYPES: Readonly<Record<string, string>> = {
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "content-security-policy":
-    "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; media-src 'self'; " +
+    "default-src 'self'; img-src 'self' https://cdn.discordapp.com https://i.ytimg.com data:; media-src 'self'; " +
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
@@ -194,7 +194,7 @@ const MEMBER_ROUTES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/api\/sounds\/(?:delete|rename|edit|preview)$/],
   ["GET", /^\/api\/previews\/[0-9a-f]{24}$/],
   ["GET", /^\/api\/music(?:\/search)?$/],
-  ["POST", /^\/api\/music\/(?:queue|skip)$/],
+  ["POST", /^\/api\/music\/(?:queue|skip|pause|loop|shuffle|volume|seek|previous)$/],
   ["GET", /^\/api\/recordings(?:\/users)?$/],
   ["GET", /^\/api\/recordings\/\d{1,15}(?:\/audio|\/peaks)?$/],
   ["POST", /^\/api\/recordings\/\d{1,15}\/sound$/],
@@ -408,6 +408,12 @@ export function createWebServer(deps: WebServerDeps): Server {
     } finally {
       lookups.delete(userId);
     }
+  };
+
+  const mayControlCurrent = (state: MusicState, viewer: SessionUser, owner: boolean): void => {
+    const current = state.current;
+    if (owner || current === null || current.requestedBy.id === viewer.id) return;
+    throw new HttpError(403, `only ${current.requestedBy.username} can rewind or seek this song`);
   };
 
   const control = (): VoiceControl => {
@@ -676,7 +682,8 @@ export function createWebServer(deps: WebServerDeps): Server {
     }
 
     if (method === "GET" && path === "/api/music") {
-      sendJson(res, 200, await control().music());
+      const after = intParam(url.searchParams.get("after"), 0, Number.MAX_SAFE_INTEGER);
+      sendJson(res, 200, await control().music(after));
       return;
     }
 
@@ -727,6 +734,60 @@ export function createWebServer(deps: WebServerDeps): Server {
       const { paused } = objectBody(await readJson(req));
       if (typeof paused !== "boolean") throw new HttpError(400, "paused must be true or false");
       sendJson(res, 200, await control().pauseMusic(paused));
+      log.info(`${viewer.username} ${paused ? "paused" : "resumed"} the music`);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/loop") {
+      const { mode } = objectBody(await readJson(req));
+      if (!isLoopMode(mode)) throw new HttpError(400, "mode must be off, queue, or track");
+      sendJson(res, 200, await control().loopMusic(mode));
+      log.info(`${viewer.username} set music loop to ${mode}`);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/shuffle") {
+      const { shuffle } = objectBody(await readJson(req));
+      if (typeof shuffle !== "boolean") throw new HttpError(400, "shuffle must be true or false");
+      sendJson(res, 200, await control().shuffleMusic(shuffle));
+      log.info(`${viewer.username} turned shuffle ${shuffle ? "on" : "off"}`);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/volume") {
+      const { volume } = objectBody(await readJson(req));
+      if (
+        typeof volume !== "number" ||
+        !Number.isSafeInteger(volume) ||
+        volume < 0 ||
+        volume > MAX_VOLUME
+      ) {
+        throw new HttpError(400, `volume must be a whole number from 0 to ${MAX_VOLUME}`);
+      }
+      sendJson(res, 200, await control().musicVolume(volume));
+      log.info(`${viewer.username} set music volume to ${volume}%`);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/seek") {
+      const { positionMs } = objectBody(await readJson(req));
+      if (typeof positionMs !== "number" || !Number.isSafeInteger(positionMs) || positionMs < 0) {
+        throw new HttpError(400, "expected a position");
+      }
+      const bot = control();
+      mayControlCurrent(await bot.music(), viewer, owner);
+      sendJson(res, 200, await bot.seekMusic(positionMs));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/music/previous") {
+      const bot = control();
+      mayControlCurrent(await bot.music(), viewer, owner);
+      const { done, state } = await bot.previousMusic();
+      log.info(
+        `${viewer.username} ${done === "restarted" ? "restarted the song" : "went back a song"}`,
+      );
+      sendJson(res, 200, state);
       return;
     }
 

@@ -2,12 +2,20 @@ import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bearerToken, readBody, tokenMatches } from "../http.ts";
 import type { Logger } from "../log.ts";
-import { MAX_QUEUE, MusicError, type MusicPlayerControl, type Requester } from "./music.ts";
+import {
+  MAX_QUEUE,
+  MAX_VOLUME,
+  MusicError,
+  isLoopMode,
+  type MusicPlayerControl,
+  type Requester,
+} from "./music.ts";
 import { soundFilePath, type Soundboard } from "./soundboard.ts";
 import { MAX_PLAYLIST_TRACKS, MAX_TRACK_MS, isVideoId, type YoutubeTrack } from "./youtube.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TITLE_CHARS = 200;
+const LONG_POLL_MS = 25_000;
 
 export interface VoiceControlOptions {
   readonly host: string;
@@ -87,6 +95,13 @@ function parseRequester(value: unknown): Requester | undefined {
   return { id, username };
 }
 
+function wholeNumber(value: unknown, max: number, what: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    throw new RequestError(400, `expected ${what}`);
+  }
+  return value;
+}
+
 function queueId(body: Record<string, unknown>): number {
   const id = body.queueId;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
@@ -104,7 +119,21 @@ export async function startVoiceControl(options: VoiceControlOptions): Promise<S
       reply(res, 401, { error: "unauthorized" });
       return;
     }
-    if (req.method === "GET" && req.url === "/music") {
+    const url = new URL(req.url ?? "/", "http://control");
+    if (req.method === "GET" && url.pathname === "/music") {
+      const after = url.searchParams.get("after");
+      if (after !== null) {
+        if (!/^\d{1,16}$/.test(after)) throw new RequestError(400, "invalid version");
+        const gone = new AbortController();
+        res.once("close", () => {
+          gone.abort();
+        });
+        await music.changed(
+          Number(after),
+          AbortSignal.any([gone.signal, AbortSignal.timeout(LONG_POLL_MS)]),
+        );
+        if (gone.signal.aborted) return;
+      }
       reply(res, 200, music.state());
       return;
     }
@@ -112,7 +141,7 @@ export async function startVoiceControl(options: VoiceControlOptions): Promise<S
       reply(res, 404, { error: "not found" });
       return;
     }
-    switch (req.url) {
+    switch (url.pathname) {
       case "/play": {
         const request = await playRequest(await readObject(req), options.soundsDir);
         if (request === undefined) {
@@ -176,12 +205,41 @@ export async function startVoiceControl(options: VoiceControlOptions): Promise<S
       case "/music/move": {
         const body = await readObject(req);
         const id = queueId(body);
-        const { index } = body;
-        if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
-          throw new RequestError(400, "expected an index");
-        }
+        const index = wholeNumber(body.index, MAX_QUEUE, "an index");
         if (!music.move(id, index)) throw new RequestError(404, "that track is no longer queued");
         reply(res, 200, music.state());
+        return;
+      }
+      case "/music/loop": {
+        const { mode } = await readObject(req);
+        if (!isLoopMode(mode)) throw new RequestError(400, "mode must be off, queue, or track");
+        music.setLoop(mode);
+        reply(res, 200, music.state());
+        return;
+      }
+      case "/music/shuffle": {
+        const { shuffle } = await readObject(req);
+        if (typeof shuffle !== "boolean") {
+          throw new RequestError(400, "shuffle must be true or false");
+        }
+        music.setShuffle(shuffle);
+        reply(res, 200, music.state());
+        return;
+      }
+      case "/music/volume": {
+        music.setVolume(wholeNumber((await readObject(req)).volume, MAX_VOLUME, "a volume"));
+        reply(res, 200, music.state());
+        return;
+      }
+      case "/music/seek": {
+        const body = await readObject(req);
+        music.seek(wholeNumber(body.positionMs, MAX_TRACK_MS, "a position"));
+        reply(res, 200, music.state());
+        return;
+      }
+      case "/music/previous": {
+        const done = music.previous();
+        reply(res, 200, { done, state: music.state() });
         return;
       }
       default:

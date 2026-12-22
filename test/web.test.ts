@@ -17,7 +17,7 @@ import { createWebServer, parseRange } from "../src/web/server.ts";
 import { SoundLibrary, cleanFileName, resolveInside } from "../src/web/sounds.ts";
 import { cleanTranscript, soundBaseName, transcriptPreview } from "../src/voice/naming.ts";
 import { OPUS_SILENCE_FRAME, OggOpusWriter, readOggOpus } from "../src/voice/ogg-opus.ts";
-import type { QueuedTrack } from "../src/voice/music.ts";
+import type { MusicState, QueuedTrack } from "../src/voice/music.ts";
 import { RECORDING_KEY } from "../src/voice/settings.ts";
 import { YoutubeError, type Lookup, type YoutubeTrack } from "../src/voice/youtube.ts";
 import {
@@ -258,6 +258,13 @@ describe("voice control client", () => {
       auth: "Bearer secret-token-0123456",
       body: undefined,
     });
+    await client.music(7);
+    assert.equal(seen[2]?.url, "http://usher:1791/music?after=7");
+    await client.loopMusic("queue");
+    assert.deepEqual(
+      [seen[3]?.url, seen[3]?.body],
+      ["http://usher:1791/music/loop", { mode: "queue" }],
+    );
     const failure = async (status: number, message: RegExp) => {
       await assert.rejects(client.stop(), (error: unknown) => {
         assert.ok(error instanceof VoiceControlError);
@@ -513,7 +520,10 @@ describe("web server", () => {
         ? Promise.resolve()
         : Promise.reject(new VoiceControlError(503, "the bot is not reachable"));
     },
-    music: () => Promise.resolve(musicState()),
+    music: (after) => {
+      if (after !== undefined) controlCalls.push(`wait after ${after}`);
+      return Promise.resolve(musicState());
+    },
     queueMusic: (tracks, requestedBy) => {
       const added = tracks.map((track) => ({ ...track, queueId: nextQueueId++, requestedBy }));
       musicQueue.push(...added);
@@ -540,16 +550,41 @@ describe("web server", () => {
       controlCalls.push(`move ${queueId} to ${index}`);
       return Promise.resolve(musicState());
     },
+    loopMusic: (mode) => {
+      controlCalls.push(`loop ${mode}`);
+      return Promise.resolve(musicState());
+    },
+    shuffleMusic: (shuffle) => {
+      controlCalls.push(`shuffle ${String(shuffle)}`);
+      return Promise.resolve(musicState());
+    },
+    musicVolume: (volume) => {
+      controlCalls.push(`volume ${volume}`);
+      return Promise.resolve(musicState());
+    },
+    seekMusic: (positionMs) => {
+      controlCalls.push(`seek ${positionMs}`);
+      return Promise.resolve(musicState());
+    },
+    previousMusic: () => {
+      controlCalls.push("previous");
+      return Promise.resolve({ done: "previous", state: musicState() });
+    },
   };
   const musicQueue: QueuedTrack[] = [];
   let nextQueueId = 1;
   let trackVanishes = false;
-  const musicState = () => {
+  const musicState = (): MusicState => {
     const [current, ...queue] = musicQueue;
     return {
-      current: current === undefined ? null : { ...current, positionMs: 0 },
+      version: 1,
+      current: current === undefined ? null : { ...current, positionMs: 0, status: "playing" },
       paused: false,
+      loop: "off",
+      shuffle: false,
+      volume: 100,
       queue,
+      history: [],
     };
   };
   const song = (id: string, title: string): YoutubeTrack => ({
@@ -1183,7 +1218,6 @@ describe("web server", () => {
       ["POST", "/api/recordings/1/edit", "{}"],
       ["POST", "/api/recordings/1/preview", "{}"],
       ["PUT", "/api/recordings/1/favorite", "{}"],
-      ["POST", "/api/music/pause", "{}"],
       ["POST", "/api/music/clear", "{}"],
       ["POST", "/api/music/move", "{}"],
     ];
@@ -1440,5 +1474,58 @@ describe("web server", () => {
     );
     await call("/api/music/clear", { method: "POST", headers: json, body: "{}" });
     assert.deepEqual(controlCalls, ["pause true", "move 3 to 0", "clear"]);
+  });
+
+  it("lets members steer the music and only seek or rewind songs they added", async () => {
+    const json = { "content-type": "application/json" };
+    const post = (as: typeof call, route: string, body: unknown) =>
+      as(`/api/music/${route}`, { method: "POST", headers: json, body: JSON.stringify(body) });
+    musicQueue.length = 0;
+    controlCalls.length = 0;
+
+    assert.equal((await post(asMember, "previous", {})).status, 200, "anyone when idle");
+    await post(call, "queue", { url: "https://youtu.be/dQw4w9WgXcQ" });
+    assert.equal((await post(asMember, "pause", { paused: true })).status, 200);
+    assert.equal((await post(asMember, "loop", { mode: "track" })).status, 200);
+    assert.equal((await post(asMember, "shuffle", { shuffle: true })).status, 200);
+    assert.equal((await post(asMember, "volume", { volume: 35 })).status, 200);
+    const seek = await post(asMember, "seek", { positionMs: 5_000 });
+    assert.equal(seek.status, 403);
+    assert.match(await errorOf(seek), /only jaime can rewind or seek/);
+    assert.equal((await post(asMember, "previous", {})).status, 403);
+    assert.equal((await post(call, "seek", { positionMs: 5_000 })).status, 200);
+
+    musicQueue.length = 0;
+    await post(asMember, "queue", { url: "https://youtu.be/dQw4w9WgXcQ" });
+    assert.equal((await post(asMember, "seek", { positionMs: 9_000 })).status, 200);
+    assert.equal((await post(asMember, "previous", {})).status, 200);
+
+    for (const [route, body] of [
+      ["loop", { mode: "always" }],
+      ["shuffle", { shuffle: "yes" }],
+      ["volume", { volume: 150 }],
+      ["volume", { volume: 2.5 }],
+      ["seek", { positionMs: -5 }],
+      ["pause", {}],
+    ] as const) {
+      assert.equal(
+        (await post(asMember, route, body)).status,
+        400,
+        `${route} ${JSON.stringify(body)}`,
+      );
+    }
+    assert.equal((await asMember("/api/music?after=12")).status, 200);
+    assert.equal((await asMember("/api/music?after=soon")).status, 400);
+    assert.deepEqual(controlCalls, [
+      "previous",
+      "pause true",
+      "loop track",
+      "shuffle true",
+      "volume 35",
+      "seek 5000",
+      "seek 9000",
+      "previous",
+      "wait after 12",
+    ]);
   });
 });

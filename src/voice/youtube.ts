@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import type { Readable } from "node:stream";
+import { PassThrough, type Readable } from "node:stream";
 import { promisify } from "node:util";
 import type { Logger } from "../log.ts";
 
@@ -11,6 +11,19 @@ export const SEARCH_RESULTS = 5;
 const MAX_TITLE_CHARS = 200;
 const MAX_QUERY_CHARS = 200;
 const LOOKUP_TIMEOUT_MS = 45_000;
+const KNOWN_TTL_MS = 60 * 60_000;
+const MAX_KNOWN = 500;
+const PREPARED_TTL_MS = 60 * 60_000;
+const MAX_PREPARED = 8;
+const AUDIO_FORMAT = "bestaudio/best";
+const BULKY_INFO_KEYS = [
+  "thumbnails",
+  "automatic_captions",
+  "subtitles",
+  "heatmap",
+  "requested_formats",
+  "requested_downloads",
+];
 const YT_DLP_BASE_ARGS = [
   "--ignore-config",
   "--no-cache-dir",
@@ -144,15 +157,19 @@ const runYtDlp: RunYtDlp = async (args) => {
 export interface YoutubeDeps {
   readonly log: Logger;
   readonly run?: RunYtDlp;
+  readonly now?: () => number;
 }
 
 export class Youtube {
   readonly #log: Logger;
   readonly #run: RunYtDlp;
+  readonly #now: () => number;
+  readonly #known = new Map<string, { readonly track: YoutubeTrack; readonly at: number }>();
 
   constructor(deps: YoutubeDeps) {
     this.#log = deps.log;
     this.#run = deps.run ?? runYtDlp;
+    this.#now = deps.now ?? (() => Date.now());
   }
 
   async search(query: string): Promise<YoutubeTrack[]> {
@@ -165,13 +182,17 @@ export class Youtube {
       ["--flat-playlist", "-J", `ytsearch${SEARCH_RESULTS}:${cleaned}`],
       "search YouTube",
     );
-    return lookupFromInfo(info).tracks;
+    return this.#remember(lookupFromInfo(info).tracks);
   }
 
   async resolve(input: string): Promise<Lookup> {
     const link = parseYoutubeLink(input);
     if (link === undefined)
       throw new YoutubeError(400, "that is not a YouTube video or playlist link");
+    const known = link.kind === "video" ? this.#known.get(link.id) : undefined;
+    if (known !== undefined && this.#now() - known.at < KNOWN_TTL_MS) {
+      return { tracks: [known.track], skipped: 0 };
+    }
     const args =
       link.kind === "video"
         ? ["--flat-playlist", "-J", "--no-playlist", "--", videoUrl(link.id)]
@@ -188,7 +209,21 @@ export class Youtube {
           : "nothing playable at that link",
       );
     }
+    this.#remember(lookup.tracks);
     return lookup;
+  }
+
+  #remember(tracks: YoutubeTrack[]): YoutubeTrack[] {
+    const at = this.#now();
+    for (const track of tracks) {
+      this.#known.delete(track.id);
+      this.#known.set(track.id, { track, at });
+    }
+    for (const id of this.#known.keys()) {
+      if (this.#known.size <= MAX_KNOWN) break;
+      this.#known.delete(id);
+    }
+    return tracks;
   }
 
   async #lookup(args: readonly string[], what: string): Promise<unknown> {
@@ -208,16 +243,41 @@ export class Youtube {
   }
 }
 
-export function streamYoutubeAudio(id: string, log: Logger): Readable {
-  if (!VIDEO_ID.test(id)) throw new YoutubeError(400, "invalid video id");
+export function trimInfo(stdout: string, id: string): string | undefined {
+  let info: unknown;
+  try {
+    info = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  if (typeof info !== "object" || info === null) return undefined;
+  const record = info as Record<string, unknown>;
+  if (record.id !== id || !Array.isArray(record.formats)) return undefined;
+  const chosen = record.formats.filter(
+    (format: unknown) =>
+      typeof format === "object" &&
+      format !== null &&
+      (format as { format_id?: unknown }).format_id === record.format_id,
+  );
+  if (chosen.length === 0) return undefined;
+  const trimmed = Object.fromEntries(
+    Object.entries({ ...record, formats: chosen }).filter(
+      ([key]) => !BULKY_INFO_KEYS.includes(key),
+    ),
+  );
+  return JSON.stringify(trimmed);
+}
+
+export type DownloadAudio = (info: string, id: string, log: Logger) => Readable;
+
+const downloadAudio: DownloadAudio = (info, id, log) => {
   const child = spawn(
     "yt-dlp",
-    [
-      ...YT_DLP_BASE_ARGS,
-      ...["--quiet", "-f", "bestaudio/best", "--no-playlist", "-o", "-", "--", videoUrl(id)],
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    [...YT_DLP_BASE_ARGS, "--quiet", "--load-info-json", "-", "-f", AUDIO_FORMAT, "-o", "-"],
+    { stdio: ["pipe", "pipe", "pipe"] },
   );
+  child.stdin.on("error", () => undefined);
+  child.stdin.end(info);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     stderr = (stderr + chunk).slice(-2_000);
@@ -236,4 +296,86 @@ export function streamYoutubeAudio(id: string, log: Logger): Readable {
     if (child.exitCode === null) child.kill();
   });
   return child.stdout;
+};
+
+export interface YoutubeAudioDeps {
+  readonly log: Logger;
+  readonly run?: RunYtDlp;
+  readonly download?: DownloadAudio;
+  readonly now?: () => number;
+}
+
+export class YoutubeAudio {
+  readonly #log: Logger;
+  readonly #run: RunYtDlp;
+  readonly #download: DownloadAudio;
+  readonly #now: () => number;
+  readonly #prepared = new Map<
+    string,
+    { readonly at: number; readonly info: Promise<string | undefined> }
+  >();
+
+  constructor(deps: YoutubeAudioDeps) {
+    this.#log = deps.log;
+    this.#run = deps.run ?? runYtDlp;
+    this.#download = deps.download ?? downloadAudio;
+    this.#now = deps.now ?? (() => Date.now());
+  }
+
+  prepare(id: string): void {
+    if (VIDEO_ID.test(id)) void this.#info(id);
+  }
+
+  stream(id: string): Readable {
+    if (!VIDEO_ID.test(id)) throw new YoutubeError(400, "invalid video id");
+    const out = new PassThrough();
+    void this.#info(id).then((info) => {
+      if (out.destroyed) return;
+      if (info === undefined) {
+        out.destroy(new Error(`could not read video ${id}`));
+        return;
+      }
+      const audio = this.#download(info, id, this.#log);
+      audio.once("error", (error) => out.destroy(error));
+      out.once("close", () => audio.destroy());
+      audio.pipe(out);
+    });
+    return out;
+  }
+
+  #info(id: string): Promise<string | undefined> {
+    const now = this.#now();
+    const cached = this.#prepared.get(id);
+    if (cached !== undefined && now - cached.at < PREPARED_TTL_MS) return cached.info;
+    const info = this.#extract(id).then((value) => {
+      if (value === undefined && this.#prepared.get(id)?.info === info) this.#prepared.delete(id);
+      return value;
+    });
+    this.#prepared.delete(id);
+    this.#prepared.set(id, { at: now, info });
+    for (const key of this.#prepared.keys()) {
+      if (this.#prepared.size <= MAX_PREPARED) break;
+      this.#prepared.delete(key);
+    }
+    return info;
+  }
+
+  async #extract(id: string): Promise<string | undefined> {
+    try {
+      const stdout = await this.#run([
+        "-J",
+        "-f",
+        AUDIO_FORMAT,
+        "--no-playlist",
+        "--",
+        videoUrl(id),
+      ]);
+      const info = trimInfo(stdout, id);
+      if (info === undefined) this.#log.warn(`yt-dlp gave no playable format for ${id}`);
+      return info;
+    } catch (error: unknown) {
+      this.#log.warn(`yt-dlp could not read ${id}: ${(error as Error).message}`);
+      return undefined;
+    }
+  }
 }
