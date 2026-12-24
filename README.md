@@ -24,6 +24,11 @@ Discord bot for monitoring and managing a Minecraft server over the Minecraft Se
 | `/mc pardon <player>`        | Unban a player                                                       | Manage Server |
 | `/mc say <message>`          | Broadcast a message in game                                          | Manage Server |
 | `/mc health`                 | Check TPS, top entities, and generate Spark health + profiler links  | Manage Server |
+| `/mc start`                  | Start the server                                                     | Bot owner     |
+| `/mc stop`                   | Save and stop the server; it stays off until `/mc start`             | Bot owner     |
+| `/mc restart`                | Save and restart the server                                          | Bot owner     |
+
+`/mc start`, `/mc stop`, and `/mc restart` work only for Discord user `276153117651894285` (`SERVER_POWER_USER_ID` in `src/discord/commands.ts`); Discord shows them to everyone who can see `/mc`, but the bot refuses anyone else. They go through the `docker-proxy` service, which lets the bot start, stop, and restart the `minecraft` container and blocks every other Docker request. A stop gives the server up to 60 seconds to save before it is killed.
 
 ## Leveling System (Guild `401520007227506698`)
 
@@ -144,6 +149,7 @@ chmod 600 .env
 | `STATUS_CHANNEL_ID`             | Yes      | —                     | Text channel ID for the live status embed                                                                                 |
 | `MC_MANAGEMENT_URL`             | Yes      | —                     | WebSocket URL (`ws://` or `wss://`) of the Minecraft management server                                                    |
 | `MC_MANAGEMENT_SECRET`          | Yes      | —                     | 40-character alphanumeric bearer secret for the management server                                                         |
+| `MC_CONTAINER_URL`              | No       | —                     | Docker API URL of the Minecraft container, enables `/mc start`, `stop`, and `restart` (set by Compose)                    |
 | `MC_RCON_PASSWORD`              | No       | —                     | Optional RCON password to enable low-TPS alerts and `/mc health`                                                          |
 | `MC_RCON_HOST` / `MC_RCON_PORT` | No       | `minecraft` / `25575` | RCON host and port on the Docker network                                                                                  |
 | `TPS_ALERT_THRESHOLD`           | No       | `15`                  | 1-minute TPS threshold (2 consecutive low checks) that triggers a `#admin-log` alert                                      |
@@ -187,7 +193,7 @@ The bot posts `content` to the admin log channel. trapaholics backup scripts use
 docker compose up -d --build
 ```
 
-Services: `usher` (the bot), `web` (the site), `whisper` (transcription), and `frpc` (tunnel to the GCP relay). Before the first start, download the whisper models into `data/whisper/`:
+Services: `usher` (the bot), `docker-proxy` (restricted Docker access for `/mc start`, `stop`, and `restart`; needs `DOCKER_GID` to match `stat -c %g /var/run/docker.sock`, defaults to 986), `web` (the site), `whisper` (transcription), and `frpc` (tunnel to the GCP relay). Before the first start, download the whisper models into `data/whisper/`:
 
 ```bash
 mkdir -p data/whisper && cd data/whisper
@@ -276,6 +282,7 @@ deploy/
   mc/
     rpc.ts              JSON-RPC 2.0 WebSocket client with reconnect/backoff
     server.ts           Minecraft server state sync and event emitter
+    power.ts            Minecraft container start, stop, and restart through docker-proxy
     rcon.ts             Optional RCON client for lag checks and /mc health
     lag-monitor.ts      Low-TPS polling, Spark URL capture, and admin-log alerts
     death-log.ts        latest.log tailer and death message parser

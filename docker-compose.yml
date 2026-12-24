@@ -16,6 +16,7 @@ services:
       MC_LOG_PATH: /mclogs/latest.log
       SOUNDS_DIR: /sounds
       WHISPER_URL: http://whisper:8080
+      MC_CONTAINER_URL: http://docker-proxy:2375/containers/minecraft
     volumes:
       - ./data:/data
       - ./sounds:/sounds:ro
@@ -28,6 +29,30 @@ services:
       mc:
         ipv4_address: 172.28.10.12
       default:
+      docker-control:
+    depends_on:
+      - docker-proxy
+
+  # Lets the bot start, stop, and restart the minecraft container and nothing else.
+  # The Docker socket is root on the host, so never mount it into usher or web.
+  docker-proxy:
+    image: wollomatic/socket-proxy:1.14.0
+    container_name: usher-docker-proxy
+    command:
+      - -listenip=0.0.0.0
+      - -allowfrom=usher
+      - -allowPOST=/containers/minecraft/(start|stop|restart)
+    restart: unless-stopped
+    read_only: true
+    user: "65534:${DOCKER_GID:-986}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-control
 
   # Web UI at https://usher.jaimexu.dev (via frpc -> GCP relay). Members of the
   # leveling guild sign in with Discord; WEB_OWNER_ID has full access. Sound
@@ -110,3 +135,5 @@ networks:
   mc:
     external: true
     name: trapaholics_mc
+  docker-control:
+    internal: true

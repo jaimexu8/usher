@@ -27,6 +27,7 @@ import { LevelingService } from "./leveling/service.ts";
 import type { Logger } from "./log.ts";
 import { LogTailer, parseDeathLine } from "./mc/death-log.ts";
 import { LagMonitor } from "./mc/lag-monitor.ts";
+import { ServerPower } from "./mc/power.ts";
 import { sendRconCommand } from "./mc/rcon.ts";
 import { RpcClient } from "./mc/rpc.ts";
 import { MinecraftServer, STOPPING, type Player, type ServerSnapshot } from "./mc/server.ts";
@@ -206,6 +207,10 @@ export class Bot {
               }
               return this.#lagMonitor.captureHealthReport();
             },
+      power:
+        this.#config.containerUrl === undefined
+          ? undefined
+          : new ServerPower(this.#config.containerUrl),
       log: this.#log.child("commands"),
     });
     client.on(Events.InteractionCreate, (interaction) => {

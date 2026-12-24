@@ -27,6 +27,7 @@ export interface Config {
   welcomeChannelName: string;
   managementUrl: string;
   managementSecret: string;
+  containerUrl: string | undefined;
   rcon: { host: string; port: number; password: string } | undefined;
   sparkActivityPath: string | undefined;
   serverLogPath: string | undefined;
@@ -154,6 +155,7 @@ export function loadConfig(env: Env): Config {
     welcomeChannelName,
     managementUrl,
     managementSecret,
+    containerUrl: optionalUrl(env, "MC_CONTAINER_URL"),
     rcon:
       rconPassword === undefined
         ? undefined

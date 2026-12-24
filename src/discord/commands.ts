@@ -13,11 +13,29 @@ import {
 import { formatDuration } from "../format.ts";
 import type { Logger } from "../log.ts";
 import { formatLagAlert, type LagReport } from "../mc/lag-monitor.ts";
+import { PowerBusyError, type PowerAction, type ServerPower } from "../mc/power.ts";
 import type { MinecraftServer } from "../mc/server.ts";
 import { NotConnectedError } from "../mc/rpc.ts";
 import type { Store } from "../store.ts";
 import type { Faces } from "./faces.ts";
 import { renderStatus, type StatusContext } from "./status.ts";
+
+const SERVER_POWER_USER_ID = "276153117651894285";
+
+const POWER_REPLIES: Record<PowerAction, { done: string; unchanged: string }> = {
+  start: {
+    done: "Starting the server. The status message updates when it is online.",
+    unchanged: "The server is already running.",
+  },
+  stop: {
+    done: "The server stopped. It stays off until `/mc start`.",
+    unchanged: "The server is already stopped.",
+  },
+  restart: {
+    done: "The server stopped and is starting again. The status message updates when it is online.",
+    unchanged: "The server did not need a restart.",
+  },
+};
 
 const NAME_PATTERN = /^\.?[A-Za-z0-9_ ]{1,32}$/;
 
@@ -85,6 +103,15 @@ export function commandDefinitions(): RESTPostAPIChatInputApplicationCommandsJSO
         sub
           .setName("health")
           .setDescription("Check TPS, entities, and generate Spark health + profiler reports"),
+      )
+      .addSubcommand((sub) =>
+        sub.setName("start").setDescription("Start the server (bot owner only)"),
+      )
+      .addSubcommand((sub) =>
+        sub.setName("stop").setDescription("Save and stop the server (bot owner only)"),
+      )
+      .addSubcommand((sub) =>
+        sub.setName("restart").setDescription("Save and restart the server (bot owner only)"),
       ),
   ].map((builder) => builder.toJSON());
 }
@@ -96,6 +123,7 @@ export interface CommandDeps {
   status: Omit<StatusContext, "face" | "sessionStart">;
   adminLog: (text: string) => void;
   captureHealth?: (() => Promise<LagReport>) | undefined;
+  power?: ServerPower | undefined;
   log: Logger;
 }
 
@@ -248,6 +276,11 @@ export class Commands {
       return;
     }
 
+    if (sub === "start" || sub === "stop" || sub === "restart") {
+      await this.#power(interaction, sub, actor);
+      return;
+    }
+
     const name = interaction.options.getString("player", true).trim();
     if (!NAME_PATTERN.test(name)) {
       await this.#reply(interaction, "That is not a valid Minecraft name.");
@@ -297,6 +330,31 @@ export class Commands {
       }
       default:
         await this.#reply(interaction, "Unknown subcommand.");
+    }
+  }
+
+  async #power(
+    interaction: ChatInputCommandInteraction,
+    action: PowerAction,
+    actor: string,
+  ): Promise<void> {
+    const { power, adminLog } = this.#deps;
+    if (interaction.user.id !== SERVER_POWER_USER_ID) {
+      await this.#reply(interaction, "You are not allowed to do that.");
+      return;
+    }
+    if (power === undefined) {
+      await this.#reply(interaction, "Server start and stop is not configured.");
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    adminLog(`${actor} requested a server ${action}`);
+    try {
+      const result = await power.run(action);
+      await this.#reply(interaction, POWER_REPLIES[action][result]);
+    } catch (error) {
+      if (!(error instanceof PowerBusyError)) throw error;
+      await this.#reply(interaction, `A server ${error.action} is already in progress.`);
     }
   }
 }
