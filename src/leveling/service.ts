@@ -309,7 +309,14 @@ export class LevelingService {
       return;
     }
     await channel.send({
-      content: `<@${announcement.userId}> reached **Level ${announcement.level}**!`,
+      content: [
+        `<@${announcement.userId}>`,
+        announcement.title === undefined ? undefined : `\`${announcement.title}\``,
+        `\`${announcement.totalXp.toLocaleString("en-US")} XP\``,
+        `has reached \`level ${announcement.level}\``,
+      ]
+        .filter((part) => part !== undefined)
+        .join(" · "),
       allowedMentions: { parse: [] },
     });
   }
@@ -323,7 +330,7 @@ export class LevelingService {
       return;
     }
     await channel.send({
-      content: `<@${announcement.userId}> reached **Level ${announcement.level}** and unlocked the title **${announcement.milestone.title}**!`,
+      content: `<@${announcement.userId}> reached \`Level ${announcement.level}\` and unlocked the title \`${announcement.milestone.title}\``,
       allowedMentions: { parse: [] },
     });
   }

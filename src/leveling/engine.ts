@@ -37,6 +37,8 @@ export interface VoiceChannelSnapshot {
 export interface LevelUpAnnouncement {
   readonly userId: string;
   readonly level: number;
+  readonly totalXp: number;
+  readonly title: string | undefined;
 }
 
 export interface MilestoneAnnouncement {
@@ -180,6 +182,8 @@ export class LevelingEngine {
     void this.#announceLevelUp({
       userId,
       level: result.newLevel,
+      totalXp: result.totalXp,
+      title: this.#store.getTitleForLevel(this.#config.guildId, result.newLevel)?.title,
     }).catch((error: unknown) => {
       this.#log.error(`failed to announce level up for ${userId}`, error);
     });

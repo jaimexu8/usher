@@ -278,6 +278,8 @@ describe("LevelingEngine", () => {
     }
     assert.equal(levelUps.length, 1);
     assert.equal(levelUps[0]?.level, 1);
+    assert.equal(levelUps[0].totalXp, 120);
+    assert.equal(levelUps[0].title, undefined);
     assert.equal(milestones.length, 0);
 
     // Push past level 2 (255 XP total) via voice -> milestone announcement
@@ -297,6 +299,21 @@ describe("LevelingEngine", () => {
     const firstMilestone = milestones[0];
     assert.ok(firstMilestone !== undefined);
     assert.equal(firstMilestone.milestone.title, "Regular");
+
+    for (let i = 0; i < 30; i++) {
+      engine.tickVoice(
+        [
+          {
+            channelId: "vc-1",
+            eligibleUserIds: ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11"],
+          },
+        ],
+        t0 + 2_000_000 + i * 60_000,
+      );
+    }
+    const laterLevelUp = levelUps.filter((a) => a.userId === "u1")[1];
+    assert.equal(laterLevelUp?.level, 3);
+    assert.equal(laterLevelUp.title, "Regular");
   });
 
   it("credits message author once per (message, reactor, emoji) and ignores self-reactions", () => {
@@ -1250,7 +1267,13 @@ describe("LevelingService announcements", () => {
       log: silentLog,
     });
 
-    await service.announceLevelUp({ userId: "123", level: 5 });
+    await service.announceLevelUp({
+      userId: "123",
+      level: 15,
+      totalXp: 12_345,
+      title: "Milestone 10",
+    });
+    await service.announceLevelUp({ userId: "456", level: 5, totalXp: 900, title: undefined });
     await service.announceMilestone({
       userId: "123",
       level: 10,
@@ -1261,14 +1284,21 @@ describe("LevelingService announcements", () => {
       {
         channelId: "783199093232762882",
         payload: {
-          content: "<@123> reached **Level 5**!",
+          content: "<@123> · `Milestone 10` · `12,345 XP` · has reached `level 15`",
+          allowedMentions: { parse: [] },
+        },
+      },
+      {
+        channelId: "783199093232762882",
+        payload: {
+          content: "<@456> · `900 XP` · has reached `level 5`",
           allowedMentions: { parse: [] },
         },
       },
       {
         channelId: "434136230406651905",
         payload: {
-          content: "<@123> reached **Level 10** and unlocked the title **Milestone 10**!",
+          content: "<@123> reached `Level 10` and unlocked the title `Milestone 10`",
           allowedMentions: { parse: [] },
         },
       },
