@@ -58,6 +58,7 @@ import {
   YoutubeError,
   lookupFromInfo,
   parseYoutubeLink,
+  searchPageFromInfo,
   trimInfo,
   type YoutubeTrack,
 } from "../src/voice/youtube.ts";
@@ -731,6 +732,67 @@ describe("YouTube lookups", () => {
     assert.equal(lookup.skipped, 3);
   });
 
+  it("pages through search results with details and marks ones that can't be queued", async () => {
+    const entry = (id: string, extra: Record<string, unknown> = {}) => ({
+      id: id.padEnd(11, "x"),
+      title: id,
+      duration: 200,
+      channel: "chan",
+      channel_is_verified: true,
+      view_count: 1_234_567,
+      description: ` ${"word ".repeat(100)}`,
+      ...extra,
+    });
+    const page = searchPageFromInfo(
+      {
+        entries: [
+          entry("ok"),
+          entry("live", { duration: null, live_status: "is_live" }),
+          entry("long", { duration: MAX_TRACK_MS / 1000 + 1 }),
+          entry("odd", { duration: null, view_count: "many", channel_is_verified: "yes" }),
+          { id: "../etc", title: "bad" },
+        ],
+      },
+      1,
+    );
+    assert.deepEqual(
+      page.results.map((result) => [result.title, result.blocked]),
+      [
+        ["ok", null],
+        ["live", "live"],
+        ["long", "long"],
+        ["odd", "unknown"],
+      ],
+    );
+    const [ok, , , odd] = page.results;
+    assert.deepEqual([ok?.views, ok?.verified, ok?.durationMs], [1_234_567, true, 200_000]);
+    assert.equal(ok?.description?.length, 200);
+    assert.deepEqual([odd?.views, odd?.verified], [null, false]);
+    assert.equal(page.nextPage, null, "a short page is the last one");
+    const full = { entries: Array.from({ length: 20 }, (_, i) => entry(`v${i}`)) };
+    assert.equal(searchPageFromInfo(full, 1).nextPage, 2);
+    assert.equal(searchPageFromInfo(full, 5).nextPage, null, "five pages at most");
+
+    const calls: string[][] = [];
+    const youtube = new Youtube({
+      log: silentLogger,
+      run: (args) => {
+        calls.push([...args]);
+        return Promise.resolve(JSON.stringify(full));
+      },
+    });
+    assert.equal((await youtube.search("lofi", 3)).nextPage, 4);
+    assert.deepEqual(calls[0], [
+      "--flat-playlist",
+      "-J",
+      "--playlist-items",
+      "41:60",
+      "ytsearch60:lofi",
+    ]);
+    await youtube.resolve("https://youtu.be/v7xxxxxxxxx");
+    assert.equal(calls.length, 1, "playable search results can be added without a lookup");
+  });
+
   it("searches and resolves with fixed yt-dlp arguments and reports failures", async () => {
     const calls: string[][] = [];
     let output = JSON.stringify({ entries: [{ id: "searchedxxx", title: "Rick", duration: 213 }] });
@@ -743,8 +805,8 @@ describe("YouTube lookups", () => {
         return output === "fail" ? Promise.reject(new Error("HTTP 429")) : Promise.resolve(output);
       },
     });
-    assert.equal((await youtube.search("  rick\nastley ")).length, 1);
-    assert.deepEqual(calls[0], ["--flat-playlist", "-J", "ytsearch5:rick astley"]);
+    assert.equal((await youtube.search("  rick\nastley ")).results.length, 1);
+    assert.deepEqual(calls[0], ["--flat-playlist", "-J", "ytsearch20:rick astley"]);
     assert.deepEqual(
       (await youtube.resolve("https://youtu.be/searchedxxx")).tracks.map((t) => t.title),
       ["Rick"],
@@ -777,6 +839,7 @@ describe("YouTube lookups", () => {
     };
     await rejects(youtube.resolve("not a link"), 400, /not a YouTube/);
     await rejects(youtube.search("   "), 400, /type something/);
+    await rejects(youtube.search("rick", 6), 400, /page must be/);
     output = JSON.stringify({
       id: "livexxxxxxx",
       title: "Live",
@@ -788,7 +851,7 @@ describe("YouTube lookups", () => {
     await rejects(youtube.search("rick"), 502, /could not search/);
     output = "<html>";
     await rejects(youtube.search("rick"), 502, /could not search/);
-    assert.equal(calls.length, 6, "an empty search never runs yt-dlp");
+    assert.equal(calls.length, 6, "an empty search or a bad page never runs yt-dlp");
   });
 });
 

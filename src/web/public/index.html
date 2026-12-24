@@ -122,7 +122,16 @@
           Free for everyone. Videos up to 15 minutes, and playlists add their first 50. Sounds pause
           the music while they play.
         </p>
-        <ul class="rows" id="music-results" hidden></ul>
+        <section class="search" id="music-search" hidden>
+          <div class="search-head">
+            <span class="meta" id="search-summary"></span>
+            <button type="button" class="ghost" id="search-close">Close</button>
+          </div>
+          <ul class="results" id="music-results"></ul>
+          <button type="button" class="ghost search-more" id="search-more" hidden>
+            Show more results
+          </button>
+        </section>
 
         <div class="player" id="player">
           <img class="player-art" id="now-art" alt="" referrerpolicy="no-referrer" hidden />

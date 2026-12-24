@@ -1233,8 +1233,7 @@ async function queueTyped(url) {
   try {
     await queueLink(url);
     musicInput.value = "";
-    musicResults.hidden = true;
-    musicResults.replaceChildren();
+    closeSearch();
   } catch (error) {
     toast(errorMessage(error));
   } finally {
@@ -1242,58 +1241,169 @@ async function queueTyped(url) {
   }
 }
 
-/** @param {YoutubeTrack} result */
-function resultRow(result) {
-  const add = h("button", { type: "button", class: "pill" }, icon("add"), "Add");
-  add.addEventListener("click", () => {
-    queueFromButton(add, youtubeUrl(result.id));
+/**
+ * @typedef {{ id: string, title: string, channel: string | null, verified: boolean,
+ *   durationMs: number | null, views: number | null, description: string | null,
+ *   blocked: "live" | "long" | "unknown" | null }} SearchResult
+ * @typedef {{ results: SearchResult[], nextPage: number | null }} SearchPage
+ */
+
+const viewCount = new Intl.NumberFormat(undefined, {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+const BLOCKED_REASONS = {
+  live: "Live streams can't be queued",
+  long: "Over 15 minutes, too long to queue",
+  unknown: "Length unknown, can't be queued",
+};
+const searchMore = /** @type {HTMLButtonElement} */ (byId("search-more"));
+/** @type {{ query: string, nextPage: number | null, seen: Set<string> } | null} */
+let search = null;
+/** @type {(() => void) | null} */
+let closePreview = null;
+
+/**
+ * @param {HTMLButtonElement} thumb
+ * @param {SearchResult} result
+ */
+function openPreview(thumb, result) {
+  closePreview?.();
+  const frame = h("iframe", {
+    class: "preview-frame",
+    src: `https://www.youtube-nocookie.com/embed/${result.id}?autoplay=1&rel=0`,
+    title: `Preview of ${result.title}`,
+    allow: "autoplay; encrypted-media; picture-in-picture",
+    referrerpolicy: "strict-origin-when-cross-origin",
+    allowfullscreen: "",
   });
-  return h(
-    "li",
-    { class: "row music-row" },
-    thumbnail(result.id),
-    h(
-      "div",
-      { class: "row-main" },
-      h("span", { class: "row-name", title: result.title }, result.title),
-      h(
-        "span",
-        { class: "meta" },
-        [result.channel, formatDuration(result.durationMs)]
-          .filter((part) => part !== null)
-          .join(" · "),
-      ),
-    ),
-    add,
-  );
+  thumb.replaceWith(frame);
+  closePreview = () => {
+    frame.replaceWith(thumb);
+    closePreview = null;
+  };
 }
 
-/** @param {string} query */
-async function searchMusic(query) {
+/** @param {SearchResult} result */
+function resultItem(result) {
+  const thumb = h(
+    "button",
+    { type: "button", class: "result-thumb", "aria-label": `Preview ${result.title}` },
+    h("img", {
+      src: thumbnailUrl(result.id),
+      alt: "",
+      loading: "lazy",
+      referrerpolicy: "no-referrer",
+    }),
+    h("span", { class: "result-play" }, icon("play")),
+  );
+  if (result.durationMs !== null) {
+    thumb.append(h("span", { class: "duration-badge" }, clock(result.durationMs / 1000)));
+  } else if (result.blocked === "live") {
+    thumb.append(h("span", { class: "duration-badge live" }, "LIVE"));
+  }
+  thumb.addEventListener("click", () => {
+    openPreview(thumb, result);
+  });
+  const channel = h("span", {}, result.channel ?? "Unknown channel");
+  if (result.verified)
+    channel.append(" ", h("span", { class: "verified", title: "Verified" }, "✓"));
+  const meta = h("span", { class: "meta result-meta" }, channel);
+  if (result.views !== null) meta.append(` · ${viewCount.format(result.views)} views`);
+  const actions = h("div", { class: "result-actions" });
+  if (result.blocked === null) {
+    const add = h("button", { type: "button", class: "pill" }, icon("add"), "Add to queue");
+    add.addEventListener("click", () => {
+      queueFromButton(add, youtubeUrl(result.id));
+    });
+    actions.append(add);
+  } else {
+    actions.append(h("span", { class: "meta" }, BLOCKED_REASONS[result.blocked]));
+  }
+  const body = h(
+    "div",
+    { class: "result-body" },
+    h(
+      "a",
+      {
+        class: "result-title",
+        href: youtubeUrl(result.id),
+        target: "_blank",
+        rel: "noreferrer",
+        title: result.title,
+      },
+      result.title,
+    ),
+    meta,
+  );
+  if (result.description !== null) {
+    body.append(h("p", { class: "result-description" }, result.description));
+  }
+  body.append(actions);
+  return h("li", { class: result.blocked === null ? "result" : "result blocked" }, thumb, body);
+}
+
+function closeSearch() {
+  closePreview?.();
+  search = null;
+  byId("music-search").hidden = true;
+  musicResults.replaceChildren();
+}
+
+/**
+ * @param {string} query
+ * @param {number} page
+ */
+async function searchMusic(query, page) {
+  const first = page === 1;
+  if (first) {
+    closeSearch();
+    search = { query, nextPage: null, seen: new Set() };
+    byId("music-search").hidden = false;
+    byId("search-summary").textContent = `Searching YouTube for "${query}"…`;
+  }
+  const current = search;
+  if (current === null) return;
   musicSubmit.disabled = true;
+  searchMore.disabled = true;
+  searchMore.textContent = "Loading…";
   try {
-    const { results } = /** @type {{ results: YoutubeTrack[] }} */ (
-      await api(`/api/music/search?${new URLSearchParams({ q: query }).toString()}`)
+    const body = /** @type {SearchPage} */ (
+      await api(
+        `/api/music/search?${new URLSearchParams({ q: query, page: String(page) }).toString()}`,
+      )
     );
-    musicResults.hidden = false;
-    musicResults.replaceChildren(
-      ...(results.length === 0
-        ? [h("li", { class: "empty" }, "No videos under 15 minutes found.")]
-        : results.map(resultRow)),
-    );
+    if (search !== current) return;
+    const fresh = body.results.filter((result) => !current.seen.has(result.id));
+    for (const result of fresh) current.seen.add(result.id);
+    current.nextPage = body.nextPage;
+    musicResults.append(...fresh.map(resultItem));
+    byId("search-summary").textContent =
+      current.seen.size === 0 ? `No videos found for "${query}"` : `Results for "${query}"`;
   } catch (error) {
     toast(errorMessage(error));
+    if (first && search === current) closeSearch();
   } finally {
     musicSubmit.disabled = false;
+    searchMore.disabled = false;
+    searchMore.textContent = "Show more results";
+    searchMore.hidden = (search?.nextPage ?? null) === null;
   }
 }
+
+searchMore.addEventListener("click", () => {
+  const next = search?.nextPage ?? null;
+  if (search !== null && next !== null) void searchMusic(search.query, next);
+});
+
+byId("search-close").addEventListener("click", closeSearch);
 
 musicForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const text = musicInput.value.trim();
   if (text === "") return;
   const link = asYoutubeLink(text);
-  void (link === undefined ? searchMusic(text) : queueTyped(link));
+  void (link === undefined ? searchMusic(text, 1) : queueTyped(link));
 });
 
 /**

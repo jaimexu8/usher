@@ -7,7 +7,9 @@ const execFileAsync = promisify(execFile);
 
 export const MAX_TRACK_MS = 15 * 60_000;
 export const MAX_PLAYLIST_TRACKS = 50;
-export const SEARCH_RESULTS = 5;
+export const SEARCH_PAGE_SIZE = 20;
+export const MAX_SEARCH_PAGES = 5;
+const MAX_DESCRIPTION_CHARS = 200;
 const MAX_TITLE_CHARS = 200;
 const MAX_QUERY_CHARS = 200;
 const LOOKUP_TIMEOUT_MS = 45_000;
@@ -57,6 +59,22 @@ export interface YoutubeTrack {
   readonly title: string;
   readonly channel: string | null;
   readonly durationMs: number;
+}
+
+export interface SearchResult {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: string | null;
+  readonly verified: boolean;
+  readonly durationMs: number | null;
+  readonly views: number | null;
+  readonly description: string | null;
+  readonly blocked: "live" | "long" | "unknown" | null;
+}
+
+export interface SearchPage {
+  readonly results: SearchResult[];
+  readonly nextPage: number | null;
 }
 
 export type YoutubeLink =
@@ -121,6 +139,59 @@ function trackFromEntry(entry: unknown): YoutubeTrack | "skip" | undefined {
   };
 }
 
+function searchResultFromEntry(entry: unknown): SearchResult | undefined {
+  if (typeof entry !== "object" || entry === null) return undefined;
+  const info = entry as Record<string, unknown>;
+  const { id, title, duration, view_count: views, description } = info;
+  if (typeof id !== "string" || !VIDEO_ID.test(id)) return undefined;
+  const durationMs =
+    typeof duration === "number" && Number.isFinite(duration) && duration > 0
+      ? Math.round(duration * 1_000)
+      : null;
+  const live = info.live_status === "is_live" || info.live_status === "is_upcoming";
+  const name =
+    typeof info.channel === "string"
+      ? info.channel
+      : typeof info.uploader === "string"
+        ? info.uploader
+        : null;
+  return {
+    id,
+    title: (typeof title === "string" && title.trim() !== "" ? title.trim() : id).slice(
+      0,
+      MAX_TITLE_CHARS,
+    ),
+    channel: name,
+    verified: info.channel_is_verified === true,
+    durationMs,
+    views: typeof views === "number" && Number.isSafeInteger(views) ? views : null,
+    description:
+      typeof description === "string" && description.trim() !== ""
+        ? description.trim().slice(0, MAX_DESCRIPTION_CHARS)
+        : null,
+    blocked: live
+      ? "live"
+      : durationMs === null
+        ? "unknown"
+        : durationMs > MAX_TRACK_MS
+          ? "long"
+          : null,
+  };
+}
+
+export function searchPageFromInfo(info: unknown, page: number): SearchPage {
+  const entries =
+    typeof info === "object" &&
+    info !== null &&
+    Array.isArray((info as { entries?: unknown }).entries)
+      ? (info as { entries: unknown[] }).entries
+      : [];
+  return {
+    results: entries.map(searchResultFromEntry).filter((result) => result !== undefined),
+    nextPage: entries.length >= SEARCH_PAGE_SIZE && page < MAX_SEARCH_PAGES ? page + 1 : null,
+  };
+}
+
 export function lookupFromInfo(info: unknown): Lookup {
   const entries =
     typeof info === "object" &&
@@ -172,17 +243,23 @@ export class Youtube {
     this.#now = deps.now ?? (() => Date.now());
   }
 
-  async search(query: string): Promise<YoutubeTrack[]> {
+  async search(query: string, page = 1): Promise<SearchPage> {
     const cleaned = query
       .replace(/\p{Cc}/gu, " ")
       .trim()
       .slice(0, MAX_QUERY_CHARS);
     if (cleaned === "") throw new YoutubeError(400, "type something to search for");
+    if (!Number.isSafeInteger(page) || page < 1 || page > MAX_SEARCH_PAGES) {
+      throw new YoutubeError(400, `page must be from 1 to ${MAX_SEARCH_PAGES}`);
+    }
+    const last = page * SEARCH_PAGE_SIZE;
+    const range = page === 1 ? [] : ["--playlist-items", `${last - SEARCH_PAGE_SIZE + 1}:${last}`];
     const info = await this.#lookup(
-      ["--flat-playlist", "-J", `ytsearch${SEARCH_RESULTS}:${cleaned}`],
+      ["--flat-playlist", "-J", ...range, `ytsearch${last}:${cleaned}`],
       "search YouTube",
     );
-    return this.#remember(lookupFromInfo(info).tracks);
+    this.#remember(lookupFromInfo(info).tracks);
+    return searchPageFromInfo(info, page);
   }
 
   async resolve(input: string): Promise<Lookup> {

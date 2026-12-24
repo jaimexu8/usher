@@ -14,7 +14,7 @@ import {
   type SettingsStore,
 } from "../voice/settings.ts";
 import type { VoiceClip, VoiceClipStore } from "../voice/store.ts";
-import { YoutubeError, type Youtube } from "../voice/youtube.ts";
+import { MAX_SEARCH_PAGES, YoutubeError, type Youtube } from "../voice/youtube.ts";
 import { AllowanceError, type Allowance, type Charge } from "./allowance.ts";
 import {
   LoginLimiter,
@@ -55,6 +55,7 @@ const AUDIO_TYPES: Readonly<Record<string, string>> = {
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "content-security-policy":
     "default-src 'self'; img-src 'self' https://cdn.discordapp.com https://i.ytimg.com data:; media-src 'self'; " +
+    "frame-src https://www.youtube-nocookie.com; " +
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
@@ -692,8 +693,8 @@ export function createWebServer(deps: WebServerDeps): Server {
 
     if (method === "GET" && path === "/api/music/search") {
       const query = url.searchParams.get("q") ?? "";
-      const results = await oneLookupAtATime(viewer.id, () => deps.youtube.search(query));
-      sendJson(res, 200, { results });
+      const page = intParam(url.searchParams.get("page"), 1, MAX_SEARCH_PAGES) ?? 1;
+      sendJson(res, 200, await oneLookupAtATime(viewer.id, () => deps.youtube.search(query, page)));
       return;
     }
 

@@ -19,7 +19,12 @@ import { cleanTranscript, soundBaseName, transcriptPreview } from "../src/voice/
 import { OPUS_SILENCE_FRAME, OggOpusWriter, readOggOpus } from "../src/voice/ogg-opus.ts";
 import type { MusicState, QueuedTrack } from "../src/voice/music.ts";
 import { RECORDING_KEY } from "../src/voice/settings.ts";
-import { YoutubeError, type Lookup, type YoutubeTrack } from "../src/voice/youtube.ts";
+import {
+  YoutubeError,
+  type Lookup,
+  type SearchPage,
+  type YoutubeTrack,
+} from "../src/voice/youtube.ts";
 import {
   VoiceControlClient,
   VoiceControlError,
@@ -595,7 +600,19 @@ describe("web server", () => {
   });
   let releaseLookup: (() => void) | undefined;
   const youtube = {
-    search: (query: string) => Promise.resolve([song("dQw4w9WgXcQ", `top hit for ${query}`)]),
+    search: (query: string, page = 1): Promise<SearchPage> =>
+      Promise.resolve({
+        results: [
+          {
+            ...song("dQw4w9WgXcQ", `top hit for ${query} on page ${page}`),
+            verified: false,
+            views: 10,
+            description: null,
+            blocked: null,
+          },
+        ],
+        nextPage: page + 1,
+      }),
     resolve: async (link: string): Promise<Lookup> => {
       if (link.includes("slow")) {
         await new Promise<void>((resolve) => {
@@ -744,6 +761,11 @@ describe("web server", () => {
     const login = await call("/login");
     assert.equal(login.status, 200);
     assert.match(login.headers.get("content-security-policy") ?? "", /default-src 'self'/);
+    assert.match(
+      login.headers.get("content-security-policy") ?? "",
+      /frame-src https:\/\/www\.youtube-nocookie\.com;/,
+      "only YouTube's privacy-enhanced player can be embedded",
+    );
   });
 
   it("serves the site icons without a session", async () => {
@@ -1436,10 +1458,11 @@ describe("web server", () => {
         requestedBy: { id: OWNER_ID, username: "jaime" },
       },
     });
-    const searched = (await (await asMember("/api/music/search?q=rick")).json()) as {
-      results: YoutubeTrack[];
-    };
-    assert.equal(searched.results[0]?.title, "top hit for rick");
+    const searched = (await (await asMember("/api/music/search?q=rick")).json()) as SearchPage;
+    assert.equal(searched.results[0]?.title, "top hit for rick on page 1");
+    const more = (await (await asMember("/api/music/search?q=rick&page=2")).json()) as SearchPage;
+    assert.deepEqual([more.results[0]?.title, more.nextPage], ["top hit for rick on page 2", 3]);
+    assert.equal((await asMember("/api/music/search?q=rick&page=9")).status, 400);
     const playlist = (await (
       await queue(asMember, "https://www.youtube.com/playlist?list=PLx")
     ).json()) as { queued: number; skipped: number };
