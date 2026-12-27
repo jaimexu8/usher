@@ -34,12 +34,7 @@ interface SparkActivityEntry {
   };
 }
 
-const DEFAULT_WORLDS = [
-  "minecraft:overworld",
-  "minecraft:the_nether",
-  "minecraft:the_end",
-  "minecraft:creative",
-];
+const DEFAULT_WORLDS = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"];
 
 const SPARK_POLL_INTERVAL_MS = 1_000;
 const SPARK_WAIT_TIMEOUT_MS = 12_000;
